@@ -1,0 +1,26 @@
+# Local application data and sensitive WhatsApp archive content.
+ewap.db
+*.db
+*.db-*
+rejected.txt
+download/
+logs/
+tmp/
+
+# Local editor and environment files.
+.vscode/
+.env
+.env.*
+
+# Go build/test artifacts.
+bin/
+dist/
+build/
+*.exe
+*.test
+*.out
+coverage.out
+
+# OS noise.
+.DS_Store
+Thumbs.db
