@@ -1,191 +1,75 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"io/fs"
 	"os"
-	"path"
-	"path/filepath"
-	"strings"
+	"os/signal"
+	"syscall"
 
-	"github.com/ahmedsat/ewap/app"
 	_ "github.com/mattn/go-sqlite3"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
+func eventHandler(evt interface{}) {
+	switch v := evt.(type) {
+	case *events.Message:
+		fmt.Println("Received a message!", v.Message.GetConversation())
+	}
+}
+
 func main() {
+	// |------------------------------------------------------------------------------------------------------|
+	// | NOTE: You must also import the appropriate DB connector, e.g. github.com/mattn/go-sqlite3 for SQLite |
+	// |------------------------------------------------------------------------------------------------------|
 
-	f, err := NewFrontend()
+	dbLog := waLog.Stdout("Database", "DEBUG", true)
+	ctx := context.Background()
+	container, err := sqlstore.New(ctx, "sqlite3", "file:examplestore.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		panic(err)
 	}
-
-	err = f.Start()
+	// If you want multiple sessions, remember their JIDs and use .GetDevice(jid) or .GetAllDevices() instead.
+	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		panic(err)
 	}
+	clientLog := waLog.Stdout("Client", "DEBUG", true)
+	client := whatsmeow.NewClient(deviceStore, clientLog)
+	client.AddEventHandler(eventHandler)
 
-}
-
-func consumeDumped(a *app.App) {
-	logFile, err := os.OpenFile("logs/log.log", os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
-	if err != nil {
-		return
-	}
-	log := app.Logger{
-		Module:      "debug",
-		Level:       app.LevelDebug,
-		Files:       []*os.File{logFile},
-		Location:    true,
-		EnableFiles: true,
-	}
-
-	err = filepath.WalkDir(path.Join(a.DownloadDir, "dump"), func(path string, d fs.DirEntry, err error) error {
-		if d.IsDir() {
-			return nil
-		}
-
-		parts := strings.Split(d.Name(), ".")
-		if len(parts) != 3 {
-			log.Errorf("unknown file (%s)", d.Name())
-			return nil
-		}
-
-		err = handelDumped(a, parts[1], path)
+	if client.Store.ID == nil {
+		// No ID stored, new login
+		qrChan, _ := client.GetQRChannel(context.Background())
+		err = client.Connect()
 		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
+			panic(err)
 		}
-
-		return os.Remove(path)
-	})
-	if err != nil {
-		fmt.Println(err)
+		for evt := range qrChan {
+			if evt.Event == "code" {
+				// Render the QR code here
+				// e.g. qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				// or just manually `echo 2@... | qrencode -t ansiutf8` in a terminal
+				fmt.Println("QR code:", evt.Code)
+			} else {
+				fmt.Println("Login event:", evt.Event)
+			}
+		}
 	} else {
-		fmt.Println("done")
-	}
-}
-
-func handelDumped(a *app.App, typ string, path string) (err error) {
-	log := a.Log
-	fmt.Println(typ, path)
-	switch t := typ; t {
-	case "NewsletterJoin":
-		result, err := app.MarshalFile[events.NewsletterJoin](path)
+		// Already logged in, just connect
+		err = client.Connect()
 		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
+			panic(err)
 		}
-		a.Handle(&result)
-	case "CallOffer":
-		result, err := app.MarshalFile[events.CallOffer](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "UnknownCallEvent":
-		result, err := app.MarshalFile[events.UnknownCallEvent](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "UserAbout":
-		result, err := app.MarshalFile[events.UserAbout](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "CallTerminate":
-		result, err := app.MarshalFile[events.CallTerminate](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "Pin":
-		result, err := app.MarshalFile[events.Pin](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "CallRelayLatency":
-		result, err := app.MarshalFile[events.CallRelayLatency](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "MarkChatAsRead":
-		result, err := app.MarshalFile[events.MarkChatAsRead](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "UndecryptableMessage":
-		result, err := app.MarshalFile[events.UndecryptableMessage](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "GroupInfo":
-		result, err := app.MarshalFile[events.GroupInfo](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "Archive":
-		result, err := app.MarshalFile[events.Archive](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "DeleteForMe":
-		result, err := app.MarshalFile[events.DeleteForMe](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "Picture":
-		result, err := app.MarshalFile[events.Picture](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "Mute":
-		result, err := app.MarshalFile[events.Mute](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "Message":
-		result, err := app.MarshalFile[events.Message](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	case "Receipt":
-		result, err := app.MarshalFile[events.Receipt](path)
-		if err != nil {
-			log.Errorf("%s - %s", err, path)
-			return nil
-		}
-		a.Handle(&result)
-	default:
-		log.Errorf("unknown type (%s)", t)
-		return nil
 	}
 
-	return nil
+	// Listen to Ctrl+C (you can also do something else that prevents the program from exiting)
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	<-c
+
+	client.Disconnect()
 }
