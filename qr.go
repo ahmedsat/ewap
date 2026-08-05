@@ -1,35 +1,69 @@
 package main
 
 import (
-	"os"
-	"os/exec"
+	"bytes"
+	"image"
+
+	"gioui.org/app"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/paint"
+	"gioui.org/widget"
+
+	"github.com/skip2/go-qrcode"
 )
 
-func ShowQrCode(s string) (err error) {
-	// qrencode -o - hi | feh -
-	qrGen := exec.Command("qrencode",
-		"-o", "-",
-		s,
+func (c *Client) ShowQRCode() (err error) {
+
+	c.w = new(app.Window)
+	c.w.Option(
+		app.Title("QR Code"),
 	)
-	qrView := exec.Command("feh", "-")
+	go func() {
 
-	r, w, err := os.Pipe()
+		var ops op.Ops
+
+		img, err := qrImage(c.QrCode)
+		if err != nil {
+			return
+		}
+
+		qr := widget.Image{
+			Src: paintImageOp(img),
+			Fit: widget.Contain,
+		}
+
+		for {
+
+			switch e := c.w.Event().(type) {
+			case app.FrameEvent:
+				gtx := app.NewContext(&ops, e)
+
+				layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return qr.Layout(gtx)
+				})
+
+				e.Frame(gtx.Ops)
+
+			case app.DestroyEvent:
+				return
+			}
+		}
+	}()
+
+	return
+}
+
+func qrImage(text string) (image.Image, error) {
+	png, err := qrcode.Encode(text, qrcode.Medium, 512)
 	if err != nil {
-		return
+		return nil, err
 	}
 
-	qrView.Stdin = r
-	qrGen.Stdout = w
+	img, _, err := image.Decode(bytes.NewReader(png))
+	return img, err
+}
 
-	err = qrGen.Start()
-	if err != nil {
-		return
-	}
-
-	err = qrView.Start()
-	if err != nil {
-		return
-	}
-
-	return nil
+func paintImageOp(img image.Image) paint.ImageOp {
+	return paint.NewImageOp(img)
 }
