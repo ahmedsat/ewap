@@ -7,8 +7,7 @@ import (
 	"path"
 	"time"
 
-	"gioui.org/app"
-	"gioui.org/io/system"
+	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -20,9 +19,7 @@ type Client struct {
 	log            waLog.Logger
 	dumpEventsPath string
 	dumpAllEvents  bool
-	QrCode         string
 	connected      bool
-	w              *app.Window
 }
 
 type ClientOptions struct {
@@ -69,19 +66,16 @@ func NewClient(opt ClientOptions) (c *Client, err error) {
 }
 
 func (c *Client) register() {
-	c.eventHandlerID = c.AddEventHandler(c.myEventHandler)
+	c.eventHandlerID = c.AddEventHandler(c.EventHandler)
 }
 
-func (c *Client) myEventHandler(evt any) {
+func (c *Client) EventHandler(evt any) {
 	log := c.log.Sub("EventHandler")
 	switch v := evt.(type) {
 	case *events.QR:
 		go func() {
 			for i, code := range v.Codes {
 				if c.connected {
-					if c.w != nil {
-						c.w.Perform(system.ActionClose)
-					}
 					break
 				}
 				fmt.Println(i, code)
@@ -89,25 +83,13 @@ func (c *Client) myEventHandler(evt any) {
 				if i == 0 {
 					timeout = 60 * time.Second
 				}
-
-				err := c.ShowQRCode()
-				if err != nil {
-					log.Errorf("Failed to show QR code: %s", err)
-				}
-
-				c.QrCode = code
+				qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
 				time.Sleep(timeout)
-			}
-			if c.w != nil {
-				c.w.Perform(system.ActionClose)
 			}
 		}()
 	case *events.PairSuccess:
 		log.Infof("Pair success: %s", v.ID)
 	case *events.Connected:
-		if c.w != nil {
-			c.w.Perform(system.ActionClose)
-		}
 		c.connected = true
 	case *events.LoggedOut:
 		c.Connect()

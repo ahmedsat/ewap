@@ -65,25 +65,10 @@ func main() {
 		panic(err)
 	}
 
-	// if client.Store.ID == nil {
-	// 	qrChan, _ := client.GetQRChannel(context.Background())
-	// 	err = client.Connect()
-	// 	if err != nil {
-	// 		panic(err)
-	// 	}
-	// 	for evt := range qrChan {
-	// 		if evt.Event == "code" {
-	// 			qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-	// 		} else {
-	// 			fmt.Println("Login event:", evt.Event)
-	// 		}
-	// 	}
-	// } else {
 	err = client.Connect()
 	if err != nil {
 		panic(err)
 	}
-	// }
 
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
