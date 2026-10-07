@@ -7,9 +7,8 @@
 package store
 
 import (
-	"log/slog"
-
 	"database/sql"
+	"log/slog"
 
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -26,13 +25,4 @@ type SQLStore struct {
 	log       *slog.Logger
 	path      string
 	closed    bool
-}
-
-// Devices returns the stored whatsmeow device(s) in pairing order. An empty
-// slice means first run (the client will have to pair).
-func (s *SQLStore) Devices() []*waStore.Device {
-	if s == nil || s.device == nil {
-		return nil
-	}
-	return []*waStore.Device{s.device}
 }

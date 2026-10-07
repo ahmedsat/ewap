@@ -114,10 +114,6 @@ func (s *SQLStore) Device() *waStore.Device {
 	return s.device
 }
 
-// Container exposes the whatsmeow sqlstore container (session tables). The
-// library needs it to refresh Device after a fresh pair.
-func (s *SQLStore) Container() *sqlstore.Container { return s.container }
-
 // NewDevice builds an unsaved device for the pairing handshake (M2). Nothing
 // hits the database until SaveDevice is called after a successful pair.
 func (s *SQLStore) NewDevice() *waStore.Device { return s.container.NewDevice() }
@@ -138,10 +134,6 @@ func (s *SQLStore) SaveDevice(ctx context.Context, d *waStore.Device) error {
 	s.device = d
 	return nil
 }
-
-// ReplaceDevice swaps in a freshly-paired device without persisting it (the
-// caller already saved it, or wants an in-memory-only session).
-func (s *SQLStore) ReplaceDevice(d *waStore.Device) { s.device = d }
 
 // Path reports the database path the store was opened with. Config uses it
 // to derive the default media cache directory.
