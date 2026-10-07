@@ -393,6 +393,52 @@ func TestReconnectDisabledStaysDisconnected(t *testing.T) {
 	t.Fatal("no DisconnectedEvent observed")
 }
 
+// TestReconnectGivesUpAfterMaxAttempts pins the hardening: once the policy
+// is exhausted the client lands in Disconnected and says so on the bus, so a
+// subscriber that follows WillReconnect is not left waiting for a retry that
+// will never come.
+func TestReconnectGivesUpAfterMaxAttempts(t *testing.T) {
+	c, fake := newFakeClient(t)
+	c.cfg.Reconnect.MaxAttempts = 2
+
+	sub := c.Subscribe()
+	defer sub.Close()
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	fake.EmitConnected()
+	wantState(t, c, types.StateConnected, 2*time.Second)
+
+	fake.ConnectErr = errors.New("tower is down")
+	fake.EmitDisconnected()
+
+	wantState(t, c, types.StateDisconnected, 2*time.Second)
+	if want := 3; fake.Calls() != want { // the first connect plus MaxAttempts retries
+		t.Errorf("ConnectContext calls = %d, want %d", fake.Calls(), want)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawPromise, sawGiveUp := false, false
+	for time.Now().Before(deadline) && !sawGiveUp {
+		de, ok := readEvent[DisconnectedEvent](t, sub)
+		if !ok {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if de.WillReconnect {
+			sawPromise = true
+		} else {
+			sawGiveUp = true
+		}
+	}
+	if !sawPromise {
+		t.Error("no DisconnectedEvent promising a retry")
+	}
+	if !sawGiveUp {
+		t.Error("no DisconnectedEvent announcing the give-up")
+	}
+}
+
 func TestStreamReplacedIsTerminal(t *testing.T) {
 	c, fake := newFakeClient(t)
 	if err := c.Start(context.Background()); err != nil {
@@ -478,17 +524,26 @@ func TestBackoffDelayBounds(t *testing.T) {
 	for attempt := 1; attempt <= 8; attempt++ {
 		for i := 0; i < 50; i++ {
 			d := backoffDelay(p, attempt)
-			// The theoretical uncapped value doubles each attempt; jitter
-			// must stay inside [d/2, d).
+			// The theoretical uncapped value doubles each attempt; the
+			// jitter must stay inside [base, base+base/2) — capped at
+			// MaxBackoff — so a retry is never *faster* than the policy's
+			// own MinBackoff floor.
 			base := p.MinBackoff << (attempt - 1)
 			if attempt > 4 { // 100,200,400,800 -> capped at 4
 				base = p.MaxBackoff
 			}
-			if d > base {
-				t.Fatalf("attempt %d: delay %v exceeds base %v", attempt, d, base)
+			ceiling := base + base/2
+			if ceiling > p.MaxBackoff {
+				ceiling = p.MaxBackoff
 			}
-			if d < base/2 {
-				t.Fatalf("attempt %d: delay %v below jitter floor %v", attempt, d, base/2)
+			if d > ceiling {
+				t.Fatalf("attempt %d: delay %v exceeds ceiling %v", attempt, d, ceiling)
+			}
+			if d < p.MinBackoff {
+				t.Fatalf("attempt %d: delay %v below MinBackoff %v", attempt, d, p.MinBackoff)
+			}
+			if d < base {
+				t.Fatalf("attempt %d: delay %v below base %v", attempt, d, base)
 			}
 		}
 	}

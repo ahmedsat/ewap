@@ -11,9 +11,10 @@ import (
 // backoffDelay returns how long to wait before retry `attempt` (1-based).
 //
 // The delay doubles from MinBackoff up to MaxBackoff and is then jittered
-// into [delay/2, delay): without jitter, every client that lost the same
-// tower would come back in lockstep and knock it over again; the lower half
-// of the window keeps a single client responsive.
+// *upward* into [delay, delay+delay/2), capped at MaxBackoff: without
+// jitter, every client that lost the same tower would come back in lockstep
+// and knock it over again, while jittering downward could retry faster than
+// MinBackoff — which the policy promises never to do.
 func backoffDelay(p ReconnectPolicy, attempt int) time.Duration {
 	if attempt < 1 {
 		attempt = 1
@@ -35,8 +36,11 @@ func backoffDelay(p ReconnectPolicy, attempt int) time.Duration {
 	if d <= 1 {
 		return d
 	}
-	// Equal jitter: [d/2, d).
-	return d/2 + time.Duration(rand.Int63n(int64(d/2))) //nolint:gosec // jitter, not crypto
+	jittered := d + time.Duration(rand.Int63n(int64(d/2)+1)) //nolint:gosec // jitter, not crypto
+	if p.MaxBackoff > 0 && jittered > p.MaxBackoff {
+		jittered = p.MaxBackoff
+	}
+	return jittered
 }
 
 // reconnectLoop owns reconnection for one Start: it waits for a disconnect
@@ -63,6 +67,10 @@ func (c *Client) retryUntilUp(ctx context.Context, reason error) {
 			// Give up on this outage but keep watching: a later disconnect
 			// (after a manual Restart) should still be handled.
 			c.setState(types.StateDisconnected, reason)
+			// The event, not just the state, has to say the retries are
+			// over: a subscriber that follows WillReconnect would wait
+			// forever on the first DisconnectedEvent's promise.
+			c.emit(DisconnectedEvent{Reason: reason, WillReconnect: false})
 			return
 		}
 
