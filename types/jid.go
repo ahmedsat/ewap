@@ -28,6 +28,22 @@ func ParseJID(s string) (JID, error) {
 	return jid, nil
 }
 
+// ChatTypeFor classifies a chat from its JID alone: the server part is the
+// only signal a bare id carries. Anything we do not recognise is an
+// individual chat rather than an error, so a odd id still renders.
+func ChatTypeFor(jid JID) ChatType {
+	switch jid.Server {
+	case waTypes.GroupServer:
+		return ChatGroup
+	case waTypes.BroadcastServer:
+		return ChatBroadcast
+	case waTypes.NewsletterServer:
+		return ChatNewsletter
+	default:
+		return ChatIndividual
+	}
+}
+
 // ParseUserJID converts a phone number ("+201234567890" or "0123 456") to a
 // direct-message JID on WhatsApp's default user server.
 func ParseUserJID(phone string) (JID, error) {

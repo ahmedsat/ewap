@@ -91,7 +91,7 @@ func (c *Client) foldConversation(ctx context.Context, conv *waHistorySync.Conve
 	row := &types.Chat{
 		JID:             jid,
 		Name:            conv.GetName(),
-		Type:            historyChatType(jid),
+		Type:            types.ChatTypeFor(jid),
 		ParticipantCnt:  len(conv.GetParticipant()),
 		Unread:          int(conv.GetUnreadCount()),
 		Pinned:          conv.GetPinned() > 0,
@@ -190,20 +190,5 @@ func (c *Client) foldPushNames(ctx context.Context, names []*waHistorySync.Pushn
 		if err := st.FillChatName(ctx, jid, name); err != nil {
 			c.cfg.Logger.Warn("history: chat name", "chat", jid, "err", err)
 		}
-	}
-}
-
-// historyChatType classifies a conversation from its JID alone: the server
-// part is the only signal a history entry carries.
-func historyChatType(jid waTypes.JID) types.ChatType {
-	switch jid.Server {
-	case waTypes.GroupServer:
-		return types.ChatGroup
-	case waTypes.BroadcastServer:
-		return types.ChatBroadcast
-	case waTypes.NewsletterServer:
-		return types.ChatNewsletter
-	default:
-		return types.ChatIndividual
 	}
 }
