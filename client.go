@@ -51,6 +51,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, ErrNoStore
 	}
 	cfg.defaults()
+	wireResolvers(cfg.Store)
 	return &Client{
 		cfg:          cfg,
 		bus:          newEventBus(cfg.Logger),

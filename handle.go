@@ -15,14 +15,20 @@ func (c *Client) handleRaw(evt any) {
 	c.handleEvents(iewap.Translate(evt))
 }
 
-// handleEvents applies each event to the state machine first, then publishes
-// it. Reactions run before the emit on purpose: a subscriber handling
-// StateChanged or DisconnectedEvent must already observe the state the
-// reaction produced, otherwise "the event says X but State() says Y" races
-// appear in every app.
+// handleEvents applies each event to the state machine, then to the store,
+// then publishes it. Both run before the emit on purpose: a subscriber
+// handling StateChanged must already observe the state the reaction
+// produced, and one handling IncomingMessage must already find the row —
+// otherwise "the event says X but State()/the store says Y" races appear in
+// every app.
 func (c *Client) handleEvents(evs []Event) {
 	for _, ev := range evs {
-		c.emit(c.react(ev))
+		ev = c.react(ev)
+		ev, ok := c.persist(ev)
+		if !ok {
+			continue
+		}
+		c.emit(ev)
 	}
 }
 
