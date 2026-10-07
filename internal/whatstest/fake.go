@@ -341,6 +341,17 @@ func (f *Fake) EmitImageMessage(chat, sender, id, caption, directPath string, da
 }
 
 // EmitEditedTextMessage pretends the sender edited an existing message.
+// EmitTextMessageAt is EmitTextMessage with a caller-chosen timestamp:
+// ordering and pagination tests need to know which message is newer.
+func (f *Fake) EmitTextMessageAt(chat, sender, id, text string, ts time.Time) {
+	info := messageInfo(chat, sender, id)
+	info.Timestamp = ts.UTC()
+	f.Emit(&events.Message{
+		Info:    info,
+		Message: &waE2E.Message{Conversation: proto.String(text)},
+	})
+}
+
 func (f *Fake) EmitEditedTextMessage(chat, sender, id, text string) {
 	f.Emit(&events.Message{
 		Info:    messageInfo(chat, sender, id),
