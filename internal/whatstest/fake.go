@@ -422,6 +422,34 @@ func (f *Fake) EmitTyping(chat, sender string, typing bool) {
 	})
 }
 
+// EmitPushName pretends the phone told us a user's display name.
+func (f *Fake) EmitPushName(user, name string) {
+	f.Emit(&events.PushName{JID: parseJID(user), NewPushName: name})
+}
+
+// EmitUserAbout pretends a user's about text changed.
+func (f *Fake) EmitUserAbout(user, about string) {
+	f.Emit(&events.UserAbout{JID: parseJID(user), Status: about})
+}
+
+// EmitPicture pretends a profile picture was set (remove clears it). Only
+// the picture id travels: fetching pixels is the app's cache to manage.
+func (f *Fake) EmitPicture(user, pictureID string, remove bool) {
+	f.Emit(&events.Picture{JID: parseJID(user), PictureID: pictureID, Remove: remove})
+}
+
+// EmitBlocklistChange reports one entry joining (blocked) or leaving the
+// blocklist.
+func (f *Fake) EmitBlocklistChange(user string, blocked bool) {
+	action := events.BlocklistChangeActionBlock
+	if !blocked {
+		action = events.BlocklistChangeActionUnblock
+	}
+	f.Emit(&events.Blocklist{
+		Changes: []events.BlocklistChange{{JID: parseJID(user), Action: action}},
+	})
+}
+
 // EmitPresence pretends the user came online (or went away).
 func (f *Fake) EmitPresence(user string, online bool, lastSeen time.Time) {
 	f.Emit(&events.Presence{

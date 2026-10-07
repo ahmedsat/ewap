@@ -135,6 +135,50 @@ func TestTranslateLogoutsAreTerminal(t *testing.T) {
 
 // TestTranslateIgnoresUnknown: whatsmeow emits dozens of event types we do
 // not surface; they must vanish rather than become "unknown" noise.
+// TestTranslateContactFacts covers the profile facts that end up folded
+// into the contact table (docs/api-design.md §14).
+func TestTranslateContactFacts(t *testing.T) {
+	wantContact := func(t *testing.T, raw any, check func(ContactChanged) bool) ContactChanged {
+		t.Helper()
+		got := Translate(raw)
+		if len(got) != 1 {
+			t.Fatalf("Translate(%T) = %d events, want 1", raw, len(got))
+		}
+		cc, ok := got[0].(ContactChanged)
+		if !ok {
+			t.Fatalf("event = %T, want ContactChanged", got[0])
+		}
+		if cc.User != parsePeer {
+			t.Errorf("user = %s, want %s", cc.User, parsePeer)
+		}
+		if !check(cc) {
+			t.Errorf("event = %+v, unexpected fields", cc)
+		}
+		return cc
+	}
+
+	wantContact(t, &events.PushName{JID: parsePeer, NewPushName: "Zoe"},
+		func(cc ContactChanged) bool { return cc.PushName == "Zoe" })
+	wantContact(t, &events.UserAbout{JID: parsePeer, Status: "soup"},
+		func(cc ContactChanged) bool { return cc.About == "soup" })
+	wantContact(t, &events.Picture{JID: parsePeer, PictureID: "pic-1"},
+		func(cc ContactChanged) bool { return cc.AvatarID == "pic-1" && !cc.PictureRemoved })
+	wantContact(t, &events.Picture{JID: parsePeer, Remove: true},
+		func(cc ContactChanged) bool { return cc.PictureRemoved && cc.AvatarID == "" })
+	wantContact(t, &events.Blocklist{Changes: []events.BlocklistChange{
+		{JID: parsePeer, Action: events.BlocklistChangeActionBlock},
+	}}, func(cc ContactChanged) bool { return cc.Blocked != nil && *cc.Blocked })
+	wantContact(t, &events.Blocklist{Changes: []events.BlocklistChange{
+		{JID: parsePeer, Action: events.BlocklistChangeActionUnblock},
+	}}, func(cc ContactChanged) bool { return cc.Blocked != nil && !*cc.Blocked })
+
+	// A "modify" action means whatsmeow re-requests the whole list; it
+	// carries no entries, so it must not surface as a refresh for anyone.
+	if got := Translate(&events.Blocklist{Action: events.BlocklistActionModify}); len(got) != 0 {
+		t.Errorf("modify action = %v events, want none", len(got))
+	}
+}
+
 func TestTranslateIgnoresUnknown(t *testing.T) {
 	if got := Translate(&events.HistorySync{}); got != nil {
 		t.Errorf("HistorySync translated to %#v, want nil", got)
