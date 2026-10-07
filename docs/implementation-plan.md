@@ -138,7 +138,8 @@ apps no longer hand-wire `sql.Open` + `sqlstore.NewWithDB` (today's
 **Acceptance criteria**
 
 ```sh
-go test ./store/... -v   # OpenSQLite on :memory:, auto-migrates, Device() non-nil, Close() idempotent
+go test ./store/... -v   # OpenSQLite on :memory: auto-migrates, kv/messages/chats round-trip,
+                        # Device() nil until the first SaveDevice, Close() idempotent
 go test ./... -race
 ```
 

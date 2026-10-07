@@ -312,7 +312,7 @@ type OutgoingMessage struct {
 // Config is required configuration. Zero fields pick safe defaults.
 type Config struct {
     Store  *store.SQLStore  // required. Its sql.DB may be nil? No: see store pkg.
-    Logger *slog.Logger     // optional; discarded internally if nil.
+    Logger *slog.Logger     // optional; defaults to a text slog logger on stdout.
 
     ClientName    string    // default "ewap"
     ClientVersion string    // default "0.1.0"
@@ -366,6 +366,10 @@ func (c *Client) Restart(ctx context.Context) error
 
 // State reports the current client state (always safe to call).
 func (c *Client) State() types.ClientState
+
+// Config exposes the effective (post-default) configuration, so a caller can
+// read back what the defaults resolved to (MaxUploadSize, Reconnect, ...).
+func (c *Client) Config() Config
 
 // WaitForState blocks until the client enters one of the given states or ctx
 // is done. Returns the entered state or ctx.Err().
@@ -646,10 +650,50 @@ func (s *SQLStore) Close() error
 
 // Device returns whatsmeow's session store. Consumed by the library internally;
 // exported so advanced apps can seed a device (e.g. restore from another box).
-func (s *SQLStore) Device() *whatsmeowStore.Device
+func (s *SQLStore) Device() *whatsmeowStore.Device   // nil until first pairing
+
+// Device lifecycle (pairing uses NewDevice + SaveDevice; apps restoring a
+// session from another box call SaveDevice directly).
+func (s *SQLStore) NewDevice() *whatsmeowStore.Device
+func (s *SQLStore) SaveDevice(ctx context.Context, d *whatsmeowStore.Device) error
+
+// Session metadata
+func (s *SQLStore) Path() string          // dbPath, used to default MediaCacheDir
+func (s *SQLStore) HasMessages(ctx) (bool, error) // false => first run, request history sync
+
+// Messages
+func (s *SQLStore) UpsertMessage(ctx, m *types.Message) error
+func (s *SQLStore) GetMessage(ctx, chat types.JID, id types.MessageID) (*types.Message, error) // (nil, nil) when unknown
+func (s *SQLStore) ListMessages(ctx, chat types.JID, opts PageOptions) ([]types.Message, error)
+func (s *SQLStore) AppendEdit(ctx, chat, id, prevBody, newBody string, editedAt time.Time) error
+func (s *SQLStore) EditHistory(ctx, chat, id) ([]types.MessageEdit, error)
+func (s *SQLStore) SetMessageStatus(ctx, chat, id, st types.MessageStatus) error
+func (s *SQLStore) SetMessageStatusBatch(ctx, chat, ids []types.MessageID, st types.MessageStatus) error
+
+// Chats
+func (s *SQLStore) UpsertChat(ctx, c *types.Chat) error
+func (s *SQLStore) GetChat(ctx, jid types.JID) (*types.Chat, error)
+func (s *SQLStore) ListChats(ctx, opts ListOptions) ([]types.Chat, error)
+func (s *SQLStore) TouchChat(ctx, jid, lastMsg *types.Message, unreadDelta int) error
+func (s *SQLStore) SetUnread(ctx, jid types.JID, n int) error
+
+// Contacts
+func (s *SQLStore) UpsertContact(ctx, c *types.Contact) error
+func (s *SQLStore) GetContact(ctx, jid types.JID) (*types.Contact, error)
+func (s *SQLStore) ListContacts(ctx, opts ListOptions) ([]types.Contact, error)
+func (s *SQLStore) SetContactBlocked(ctx, jid types.JID, blocked bool) error
+
+// Opaque key/value (history cursors, feature flags)
+func (s *SQLStore) GetKV(ctx, key string) ([]byte, error)   // (nil, nil) when absent
+func (s *SQLStore) SetKV(ctx, key string, value []byte) error
 ```
 
-**Schema (logical; exact DDL lives in `store/sqlite.go` / migration files):**
+The store's own `PageOptions`/`ListOptions` mirror the client's (§9), except
+paging keys are message-ID strings rather than `*types.MessageID` — the store
+never imports the root package. `ListMessages` always returns newest first;
+`BeforeID` walks older, `AfterID` means "strictly newer than this anchor".
+
+**Schema (normative DDL lives in `store/schema.go`):**
 
 ```
 devices(...)            whatsmeow session tables (owned by whatsmeow)
@@ -657,6 +701,7 @@ messages(id, chat_jid, sender_jid, ts, type, body, media_json, raw_json, ...)
 message_edits(message_id, seq, body, edited_at)   PK(message_id, seq)
 chats(jid, name, type, pinned, muted, archived, last_ts, ...)
 contacts(jid, name, about, avatar_url, ...)
+kv(key, value)            opaque app cursors/config (history sync offsets)
 ```
 
 **Edit history storage:** every edit event appends one
