@@ -27,6 +27,10 @@ type Config struct {
 	// under this directory (see DownloadToCache). Empty means the default
 	// "media/" under the store's directory.
 	MediaCacheDir string
+	// MediaCacheMaxBytes caps the cache: once it is exceeded the oldest
+	// files are deleted (0 means the 512 MiB default; a negative value
+	// turns eviction off entirely).
+	MediaCacheMaxBytes int64
 
 	// MaxUploadSize caps outgoing media uploads in bytes (default 100 MiB).
 	MaxUploadSize int64
@@ -66,6 +70,11 @@ func WithMaxUpload(n int64) ClientOption {
 	return func(c *Config) { c.MaxUploadSize = n }
 }
 
+// WithMediaCacheMax sets Config.MediaCacheMaxBytes.
+func WithMediaCacheMax(n int64) ClientOption {
+	return func(c *Config) { c.MediaCacheMaxBytes = n }
+}
+
 // applyOptions mutates cfg in place. Unexported: only constructors call it.
 func applyOptions(cfg *Config, opts []ClientOption) {
 	for _, o := range opts {
@@ -87,6 +96,9 @@ func (cfg *Config) defaults() {
 	}
 	if cfg.MaxUploadSize == 0 {
 		cfg.MaxUploadSize = 100 << 20
+	}
+	if cfg.MediaCacheMaxBytes == 0 {
+		cfg.MediaCacheMaxBytes = 512 << 20
 	}
 	if cfg.Reconnect == (ReconnectPolicy{}) {
 		cfg.Reconnect = ReconnectPolicy{

@@ -51,13 +51,14 @@ func New(cfg Config) (*Client, error) {
 		return nil, ErrNoStore
 	}
 	cfg.defaults()
-	wireResolvers(cfg.Store)
-	return &Client{
+	c := &Client{
 		cfg:          cfg,
 		bus:          newEventBus(cfg.Logger),
 		newTransport: newWATransport,
 		state:        types.StateNew,
-	}, nil
+	}
+	c.wireResolvers()
+	return c, nil
 }
 
 // NewSQLiteClient is the one-liner: open/create the store at dbPath and build
