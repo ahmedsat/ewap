@@ -197,6 +197,10 @@ translator that maps every whatsmeow event to one ewap event.
 
 1. `events.go`: define `Event` + all concrete events from `api-design.md` §7
    (with `EventName()` strings, `JSON`-friendly fields).
+   **Landed as `internal/ewap/events.go` + root aliases** — the definition
+   has to sit next to the translator (AGENTS.md: `internal/ewap` is the only
+   file naming whatsmeow events), otherwise root <-> internal would be an
+   import cycle. The public names are unchanged.
 2. `eventbus.go`: implement `Subscribe`, `On*` helpers, `Subscription.Close`,
    `DropOldest`/`BlockOnFull`, and the single dispatch goroutine. Enforce
    §7.1 policy. Count dropped events into a logger counter.

@@ -1,250 +1,110 @@
 package ewap
 
-import (
-	"time"
+// The event union is defined in internal/ewap and aliased into this package.
+//
+// Why: AGENTS.md designates internal/ewap as the only place allowed to name
+// whatsmeow event types. Translation (whatsmeow event -> Event) therefore has
+// to live there, which means the events it produces must be *reachable from*
+// internal/ewap without an import cycle. Defining them there and aliasing
+// them here keeps one source of truth, keeps the public names exactly what
+// docs/api-design.md §7 promises (`ewap.IncomingMessage`), and — as a bonus —
+// closes the union harder than an unexported method in the same package
+// could: no code outside internal/ewap can ever implement Event, so the type
+// switch in every app stays exhaustive by construction.
+import iewap "github.com/ahmedsat/ewap/internal/ewap"
 
-	"github.com/ahmedsat/ewap/types"
-)
+// Event is a closed union of everything the bus can deliver. Use a type
+// switch:
+//
+//	for ev := range sub.C {
+//	    switch e := ev.(type) {
+//	    case ewap.IncomingMessage: ...
+//	    case ewap.Receipt:          ...
+//	    }
+//	}
+type Event = iewap.Event
 
-// Event is every object the client's bus / Subscribe channel can deliver.
-// The marker lives on a tiny embedded struct so the library can type-switch
-// on events cheaply and so apps get compile-time checkouts.
-type Event interface{ isEvent() }
+// EventName maps an Event to its stable wire/SSE name (see docs/web-ui.md).
+// These names must not change between releases.
+func EventName(e Event) string { return iewap.EventName(e) }
 
-type eventBase struct{}
-
-func (eventBase) isEvent() {}
-
-// EventName maps an Event to its stable wire/SSE name. These names are part
-// of the public contract (see docs/web-ui.md) and must not change between
-// releases.
-func EventName(e Event) string {
-	switch e.(type) {
-	case StateChanged:
-		return "state"
-	case ConnectedEvent:
-		return "connected"
-	case DisconnectedEvent:
-		return "disconnected"
-	case LoggedOutEvent:
-		return "logged_out"
-	case QRReceived:
-		return "qr"
-	case PairSuccess:
-		return "pair_success"
-	case PairFailed:
-		return "pair_failed"
-	case IncomingMessage:
-		return "message"
-	case MessageUpdated:
-		return "updated"
-	case MessageRevoked:
-		return "revoked"
-	case Receipt:
-		return "receipt"
-	case Typing:
-		return "typing"
-	case PresenceChanged:
-		return "presence"
-	case GroupChanged:
-		return "group"
-	case ContactChanged:
-		return "contact"
-	case MediaProgress:
-		return "media"
-	case HistorySyncProgress:
-		return "hist_sync"
-	case HistorySyncDone:
-		return "hist_sync"
-	default:
-		return "unknown"
-	}
-}
-
-// PairQR is one QR frame. whatsmeow cycles codes; the library just forwards
-// them in order along with which index we're at.
-type PairQR struct {
-	Code      string        `json:"code"`       // the raw string to encode as a QR matrix
-	Index     int           `json:"index"`      // 0-based
-	Count     int           `json:"count"`      // total codes in this session
-	ExpiresIn time.Duration `json:"expires_in"` // how long to display this frame
-}
+// PairQR is one QR frame of a pairing session.
+type PairQR = iewap.PairQR
 
 // GroupChangeKind is the payload discriminator for GroupChanged.
-type GroupChangeKind int
+type GroupChangeKind = iewap.GroupChangeKind
 
+// GroupChangeKind constants, in the order docs/api-design.md §7 lists them.
 const (
-	GroupJoin GroupChangeKind = iota
-	GroupLeave
-	GroupPromote
-	GroupDemote
-	GroupSubject
-	GroupPhoto
-	GroupSettings
+	GroupJoin     = iewap.GroupJoin
+	GroupLeave    = iewap.GroupLeave
+	GroupPromote  = iewap.GroupPromote
+	GroupDemote   = iewap.GroupDemote
+	GroupSubject  = iewap.GroupSubject
+	GroupPhoto    = iewap.GroupPhoto
+	GroupSettings = iewap.GroupSettings
 )
 
-// String returns a stable lowercase name used as the "kind" payload of
-// GroupChanged events; part of the wire contract.
-func (k GroupChangeKind) String() string {
-	switch k {
-	case GroupJoin:
-		return "join"
-	case GroupLeave:
-		return "leave"
-	case GroupPromote:
-		return "promote"
-	case GroupDemote:
-		return "demote"
-	case GroupSubject:
-		return "subject"
-	case GroupPhoto:
-		return "photo"
-	case GroupSettings:
-		return "settings"
-	default:
-		return "unknown"
-	}
-}
+// --- lifecycle ---
 
 // StateChanged fires on every Client lifecycle transition.
-type StateChanged struct {
-	eventBase
-	From   types.ClientState `json:"from"`
-	To     types.ClientState `json:"to"`
-	Reason error             `json:"-"`
-}
+type StateChanged = iewap.StateChanged
 
 // ConnectedEvent fires once the socket is up and events start flowing.
-type ConnectedEvent struct {
-	eventBase
-}
+type ConnectedEvent = iewap.ConnectedEvent
 
-// DisconnectedEvent fires when the socket drops. If WillReconnect the client
-// schedules the reconnect backoff itself.
-type DisconnectedEvent struct {
-	eventBase
-	Reason        error `json:"-"`
-	WillReconnect bool  `json:"will_reconnect"`
-}
+// DisconnectedEvent fires when the socket drops.
+type DisconnectedEvent = iewap.DisconnectedEvent
 
-// LoggedOutEvent fires when the device is removed from the account servers
-// (or a multi-device revoke). The session should be deleted locally.
-type LoggedOutEvent struct {
-	eventBase
-	Reason    string `json:"reason"`
-	Permanent bool   `json:"permanent"`
-}
+// LoggedOutEvent fires when the device is removed from the account servers.
+type LoggedOutEvent = iewap.LoggedOutEvent
 
-// QRReceived carries a fresh pairing QR. The client is in StateWaitingForPair.
-type QRReceived struct {
-	eventBase
-	QR PairQR `json:"qr"`
-}
+// --- pairing ---
+
+// QRReceived carries a fresh pairing QR.
+type QRReceived = iewap.QRReceived
 
 // PairSuccess fires once the QR is scanned and the session is stored.
-type PairSuccess struct {
-	eventBase
-	Phone string `json:"phone"`
-}
+type PairSuccess = iewap.PairSuccess
 
-// PairFailed fires when a pairing attempt fails (bad/expired QR, server
-// reject). If Retryable a new QRReceived may follow.
-type PairFailed struct {
-	eventBase
-	Err       error `json:"-"`
-	Retryable bool  `json:"retryable"`
-}
+// PairFailed fires when a pairing attempt fails.
+type PairFailed = iewap.PairFailed
 
-// IncomingMessage is a fully-formed message from the network (or a message
-// that was received while offline and is now restored).
-type IncomingMessage struct {
-	eventBase
-	Message types.Message `json:"message"`
-}
+// --- messaging ---
 
-// MessageUpdated announces an edit (or, for status flips, a status change).
-// Message is the newest revision; PrevBody holds the body being replaced
-// ("" if the library had no prior version stored) so the UI can diff without
-// a round trip.
-type MessageUpdated struct {
-	eventBase
-	Message  types.Message `json:"message"`
-	PrevBody string        `json:"prev_body,omitempty"`
-}
+// IncomingMessage is a fully-formed message from the network.
+type IncomingMessage = iewap.IncomingMessage
+
+// MessageUpdated announces an edit or a status flip.
+type MessageUpdated = iewap.MessageUpdated
 
 // MessageRevoked announces a deletion/revocation.
-type MessageRevoked struct {
-	eventBase
-	Chat         types.JID       `json:"chat"`
-	MessageID    types.MessageID `json:"message_id"`
-	Sender       types.JID       `json:"sender"`
-	ViewOnceOnly bool            `json:"-"`
-}
+type MessageRevoked = iewap.MessageRevoked
 
-// Receipt announces a delivery/read state change for one or more messages.
-type Receipt struct {
-	eventBase
-	Chat       types.JID           `json:"chat"`
-	Sender     types.JID           `json:"sender,omitempty"`
-	MessageIDs []types.MessageID   `json:"message_ids"`
-	Status     types.MessageStatus `json:"status"`
-	Timestamp  time.Time           `json:"timestamp,omitempty"`
-}
+// Receipt announces a delivery/read state change for messages.
+type Receipt = iewap.Receipt
+
+// --- interaction ---
 
 // Typing announces that Sender started/stopped typing in Chat.
-type Typing struct {
-	eventBase
-	Chat   types.JID `json:"chat"`
-	Sender types.JID `json:"sender"`
-	Typing bool      `json:"typing"`
-}
+type Typing = iewap.Typing
 
-// PresenceChanged is a contact's online state change in a direct chat.
-type PresenceChanged struct {
-	eventBase
-	User     types.JID `json:"user"`
-	Online   bool      `json:"online"`
-	LastSeen time.Time `json:"last_seen,omitempty"`
-}
+// PresenceChanged is a contact's online state change.
+type PresenceChanged = iewap.PresenceChanged
 
 // GroupChanged is any membership/subject/icon/settings change in a group.
-type GroupChanged struct {
-	eventBase
-	Group        types.JID       `json:"group"`
-	Kind         GroupChangeKind `json:"kind"`
-	Subject      string          `json:"subject,omitempty"`      // for GroupSubject
-	Participants []types.JID     `json:"participants,omitempty"` // for GroupJoin/Leave/Promote/Demote
-	Sender       types.JID       `json:"sender,omitempty"`
-	Timestamp    time.Time       `json:"timestamp,omitempty"`
-}
+type GroupChanged = iewap.GroupChanged
 
-// ContactChanged fires when a cached contact needs refreshing (profile name,
-// avatar, or a new contact appears via a message).
-type ContactChanged struct {
-	eventBase
-	User types.JID `json:"user"`
-}
+// ContactChanged fires when a cached contact needs refreshing.
+type ContactChanged = iewap.ContactChanged
 
-// MediaProgress reports transfer progress for uploads/downloads. Direction is
-// "upload" or "download"; Kind is the ewap MessageType name, e.g. "image".
-type MediaProgress struct {
-	eventBase
-	Direction string `json:"direction"`
-	Kind      string `json:"kind"`
-	Transfer  int64  `json:"transfer,omitempty"` // bytes so far
-	Total     int64  `json:"total,omitempty"`    // expected bytes; 0 if unknown
-}
+// --- media & sync ---
 
-// HistorySyncProgress tracks the restore of recent history after a new
-// pairing (synced count out of total).
-type HistorySyncProgress struct {
-	eventBase
-	Total  int `json:"total"`
-	Synced int `json:"synced"`
-}
+// MediaProgress reports transfer progress for uploads/downloads.
+type MediaProgress = iewap.MediaProgress
+
+// HistorySyncProgress tracks the restore of recent history.
+type HistorySyncProgress = iewap.HistorySyncProgress
 
 // HistorySyncDone announces the restore is complete.
-type HistorySyncDone struct {
-	eventBase
-	Count int `json:"count"`
-}
+type HistorySyncDone = iewap.HistorySyncDone

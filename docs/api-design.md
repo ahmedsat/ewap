@@ -429,6 +429,14 @@ The event bus is the app's window into the library. Everything whatsmeow emits
 is folded into this closed set; a small `EventName()` string is included so
 serializers (e.g. the web UI) can dispatch over the wire.
 
+The event types below are *defined* in `internal/ewap` and aliased into
+`ewap` (see `events.go`). This is not an implementation detail: translation
+from whatsmeow events lives in `internal/ewap` per AGENTS.md, so the events
+it produces have to be declared there too or the packages would import each
+other. Apps see plain `ewap.IncomingMessage` — and because the union marker
+is unexported to `internal/ewap`, no package outside it can ever implement
+`Event`.
+
 ```go
 // Event is a closed union. Use a type switch like:
 //
