@@ -83,6 +83,9 @@ const (
 	GroupSubject
 	GroupPhoto
 	GroupSettings
+	// GroupTopic is appended after the original seven so their positions
+	// (and any value a UI already parsed) stay stable.
+	GroupTopic
 )
 
 // String returns a stable lowercase name used as the "kind" payload of
@@ -103,6 +106,8 @@ func (k GroupChangeKind) String() string {
 		return "photo"
 	case GroupSettings:
 		return "settings"
+	case GroupTopic:
+		return "topic"
 	default:
 		return "unknown"
 	}
@@ -215,6 +220,7 @@ type GroupChanged struct {
 	Group        types.JID       `json:"group"`
 	Kind         GroupChangeKind `json:"kind"`
 	Subject      string          `json:"subject,omitempty"`      // for GroupSubject
+	Topic        string          `json:"topic,omitempty"`        // for GroupTopic
 	Participants []types.JID     `json:"participants,omitempty"` // for GroupJoin/Leave/Promote/Demote
 	Sender       types.JID       `json:"sender,omitempty"`
 	Timestamp    time.Time       `json:"timestamp,omitempty"`

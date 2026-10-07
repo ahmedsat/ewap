@@ -91,10 +91,31 @@ func Translate(raw any) []Event {
 	case *events.UserAbout:
 		return []Event{ContactChanged{User: v.JID, About: v.Status}}
 	case *events.Picture:
+		// A group photo change is group news, not contact news: the chat
+		// row owns the avatar there.
+		if v.JID.Server == waTypes.GroupServer {
+			return []Event{GroupChanged{
+				Group:     v.JID,
+				Kind:      GroupPhoto,
+				Sender:    v.Author,
+				Timestamp: v.Timestamp,
+			}}
+		}
 		if v.Remove {
 			return []Event{ContactChanged{User: v.JID, PictureRemoved: true}}
 		}
 		return []Event{ContactChanged{User: v.JID, AvatarID: v.PictureID}}
+	case *events.JoinedGroup:
+		// We joined (were added, created it, or used a link). The wire
+		// carries no timestamp for this one, so it stays zero rather than
+		// pretending arrival time is when it happened.
+		return []Event{GroupChanged{
+			Group:  v.JID,
+			Kind:   GroupJoin,
+			Sender: derefJID(v.Sender),
+		}}
+	case *events.GroupInfo:
+		return translateGroupInfo(v)
 	case *events.Blocklist:
 		return translateBlocklist(v)
 	case *events.HistorySync:
@@ -117,6 +138,63 @@ func translateBlocklist(v *events.Blocklist) []Event {
 		out = append(out, ContactChanged{User: ch.JID, Blocked: &blocked})
 	}
 	return out
+}
+
+// translateGroupInfo fans one metadata event out: a single node can change
+// the subject, move several participants, and flip a setting, and an app
+// wants each of those as its own renderable fact rather than one blob.
+func translateGroupInfo(v *events.GroupInfo) []Event {
+	base := GroupChanged{
+		Group:     v.JID,
+		Sender:    derefJID(v.Sender),
+		Timestamp: v.Timestamp,
+	}
+	out := make([]Event, 0, 6)
+
+	appendKind := func(kind GroupChangeKind, set func(*GroupChanged)) {
+		e := base
+		e.Kind = kind
+		set(&e)
+		out = append(out, e)
+	}
+
+	if v.Name != nil {
+		appendKind(GroupSubject, func(e *GroupChanged) { e.Subject = v.Name.Name })
+	}
+	if v.Topic != nil {
+		appendKind(GroupTopic, func(e *GroupChanged) { e.Topic = v.Topic.Topic })
+	}
+	if len(v.Join) > 0 {
+		appendKind(GroupJoin, func(e *GroupChanged) { e.Participants = v.Join })
+	}
+	if len(v.Leave) > 0 {
+		appendKind(GroupLeave, func(e *GroupChanged) { e.Participants = v.Leave })
+	}
+	if len(v.Promote) > 0 {
+		appendKind(GroupPromote, func(e *GroupChanged) { e.Participants = v.Promote })
+	}
+	if len(v.Demote) > 0 {
+		appendKind(GroupDemote, func(e *GroupChanged) { e.Participants = v.Demote })
+	}
+	if v.Locked != nil || v.Announce != nil || v.Ephemeral != nil || v.MembershipApprovalMode != nil {
+		// Which setting moved is not part of GroupChanged; the kind tells a
+		// UI to re-read GetGroupInfo and re-render from the answer.
+		appendKind(GroupSettings, func(*GroupChanged) {})
+	}
+	if v.Delete != nil && v.Delete.Deleted {
+		// A deleted group is "gone" in the only vocabulary the union has:
+		// the roster went with it, so apps treat it like leaving.
+		appendKind(GroupLeave, func(*GroupChanged) {})
+	}
+	return out
+}
+
+// derefJID unwraps the optional sender whatsmeow attaches to group events.
+func derefJID(p *waTypes.JID) waTypes.JID {
+	if p == nil {
+		return waTypes.JID{}
+	}
+	return *p
 }
 
 // translateUndecryptable surfaces a message we could not read as a message

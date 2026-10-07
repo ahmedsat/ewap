@@ -59,6 +59,17 @@ func (c *Client) persist(ev Event) (Event, bool) {
 			c.cfg.Logger.Warn("store: contact", "user", e.User, "err", err)
 		}
 		return ev, true
+
+	case GroupChanged:
+		// Only the subject lands in the store: membership and settings are
+		// what GetGroupInfo re-reads when an app asks, while the display
+		// name is on the hot path of every chat list render.
+		if e.Kind == GroupSubject && e.Subject != "" {
+			if err := st.FillChatName(ctx, e.Group, e.Subject); err != nil {
+				c.cfg.Logger.Warn("store: group subject", "group", e.Group, "err", err)
+			}
+		}
+		return ev, true
 	}
 	return ev, true
 }

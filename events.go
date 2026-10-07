@@ -43,6 +43,7 @@ const (
 	GroupSubject  = iewap.GroupSubject
 	GroupPhoto    = iewap.GroupPhoto
 	GroupSettings = iewap.GroupSettings
+	GroupTopic    = iewap.GroupTopic
 )
 
 // --- lifecycle ---
