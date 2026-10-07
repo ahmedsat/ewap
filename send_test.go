@@ -236,10 +236,12 @@ func TestSendRejectsWhatItCannotHonour(t *testing.T) {
 			t.Errorf("err = %v, want ErrMediaUpload", err)
 		}
 	})
-	t.Run("mention everyone", func(t *testing.T) {
+	t.Run("mention everyone outside a group", func(t *testing.T) {
+		// Expansion needs a roster, and a 1:1 chat has none: the option has
+		// to fail rather than send a message that mentions nobody.
 		_, err := c.Send(ctx, sendChat, types.OutgoingMessage{Text: "hi all"}, types.MentionEveryone())
-		if !errors.Is(err, ErrUnsupported) {
-			t.Errorf("err = %v, want ErrUnsupported", err)
+		if !errors.Is(err, ErrInvalidJID) {
+			t.Errorf("err = %v, want ErrInvalidJID", err)
 		}
 	})
 	t.Run("empty message", func(t *testing.T) {

@@ -46,9 +46,22 @@ func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessa
 	}
 	params := types.ApplySendOptions(opts)
 	if params.MentionEveryone {
-		// Expanding the option needs the group roster, which this client
-		// does not hold yet — a silent no-op would ping nobody.
-		return "", fmt.Errorf("ewap: MentionEveryone: %w", ErrUnsupported)
+		// Expanding the option needs the group roster, so it costs one
+		// GetGroupInfo round trip; a silent no-op would ping nobody.
+		known := make(map[types.JID]bool, len(params.Mentions))
+		for _, j := range params.Mentions {
+			known[j] = true
+		}
+		ids, err := c.groupParticipants(ctx, chat)
+		if err != nil {
+			return "", fmt.Errorf("ewap: MentionEveryone: %w", err)
+		}
+		for _, id := range ids {
+			if !known[id] {
+				params.Mentions = append(params.Mentions, id)
+				known[id] = true
+			}
+		}
 	}
 	if params.DisappearingTimer > 0 {
 		// The timer is a chat setting, not a field on the message, so it is
