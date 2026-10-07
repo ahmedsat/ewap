@@ -341,6 +341,21 @@ by live events and (optionally) a history sync.
    build — e.g. `RequestFromPhone`/`ReuploadNeeded` on the device store; if no
    clean hook exists, patch it — see §14 "Upstream patches".) Track progress →
    `HistorySyncProgress` / `HistorySyncDone`.
+   - **Verified against the local whatsmeow build:** there is no request hook
+     for the initial restore — `RequestFromPhone`/`ReuploadNeeded` do not
+     exist, and the only public path is `BuildHistorySyncRequest` +
+     `SendPeerMessage`, an on-demand backfill that anchors on a message we
+     already have (useless against an empty store). So no patch is needed or
+     made: the phone volunteers the initial sync after pairing and whatsmeow
+     dispatches `events.HistorySync`. **Upstream patches: none.**
+   - What we do implement is the other half: folding those batches in —
+     messages re-enter through the normal translate → react → persist
+     pipeline (so RawJSON, chat touches and chat metadata behave as they do
+     live, with the per-line unread bump suppressed in favour of the
+     conversation's own count), conversation metadata fills new chat rows
+     only (a live row outranks the snapshot), push names fold into contacts,
+     and `HistorySyncProgress`/`HistorySyncDone` are the only events
+     published for the batch.
 3. `contacts.go`: fold `PushName`, `Picture`/`UserAbout` (avatar URLs deferred
    to UIs), blocklist changes into `contacts`; implement name resolution
    (`ResolveName`).

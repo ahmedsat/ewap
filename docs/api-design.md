@@ -540,7 +540,16 @@ type GroupChanged struct {
 type GroupChangeKind int
 const (GroupJoin GroupChangeKind = iota; GroupLeave; GroupPromote; GroupDemote; GroupSubject; GroupPhoto; GroupSettings)
 
-type ContactChanged struct { User types.JID } // avatar, about, or block state changed — refetch
+// ContactChanged: the contact row changed (or just became known). Only the
+// fields that actually changed are set; User alone is enough to refetch.
+type ContactChanged struct {
+    User          types.JID
+    PushName      string // new push name
+    About         string // new about text ("" means unchanged, not cleared)
+    AvatarID      string // picture changed to this id (avatar URLs stay the app's to fetch)
+    PictureRemoved bool   // picture cleared
+    Blocked       *bool  // nil when the block state did not change
+}
 
 // --- media & sync ---
 type MediaProgress struct {
@@ -549,8 +558,8 @@ type MediaProgress struct {
     Transfer  int64         // bytes so far
     Total     int64         // 0 if unknown
 }
-type HistorySyncProgress struct { Total, Synced int }
-type HistorySyncDone struct{ Count int }
+type HistorySyncProgress struct { Total, Synced int } // conversations in this batch, done so far
+type HistorySyncDone struct{ Count int }              // messages the batch contributed
 ```
 
 ### Subscription API
@@ -666,9 +675,16 @@ func (c *Client) ResolveName(ctx context.Context, jid types.JID) string
 ```
 
 **Offline behavior:** the store is the source of truth for lists; live events
-patch it upstream. After a fresh deploy with no history, the library requests a
-history sync from the phone (whatsmeow's reconnect flow) and fills the store as
-`HistorySync` batches arrive, so lists grow without a full app rewrite.
+patch it upstream. After a fresh pairing the phone sends its history itself —
+whatsmeow downloads each `HistorySync` batch, the library folds it into the
+store (messages ride the normal ingest pipeline, so RawJSON, chat touches and
+the unread rules all behave as they do live) and reports
+`HistorySyncProgress` per conversation plus a final `HistorySyncDone`. The
+raw batch never reaches subscribers: it is a whatsmeow protobuf and work to
+do, not a notification. There is no "give me everything" request to call —
+the local whatsmeow build only offers the anchor-based on-demand backfill
+(`BuildHistorySyncRequest`), so lists grow from whatever the phone
+volunteers, without a full app rewrite.
 
 ---
 
@@ -837,8 +853,9 @@ var (
 | `events.Presence` | emit `PresenceChanged`, update `contacts.online/last_seen` |
 | `events.GroupInfo` | update chat + member records, emit `GroupChanged` |
 | `events.JoinedGroup` | emit `GroupChanged{Kind:GroupJoin}` |
-| `events.Picture`, `events.UserAbout` | update contact, emit `ContactChanged` |
-| `events.HistorySync` | fold batch into store, emit `HistorySyncProgress`, then `HistorySyncDone` |
+| `events.PushName` | update `contacts.push_name`/`name`, backfill the chat name, emit `ContactChanged` |
+| `events.Picture`, `events.UserAbout` | update contact (about), emit `ContactChanged` |
+| `events.HistorySync` | fold batch into store (unread counters set from the conversation, not per line), emit `HistorySyncProgress`, then `HistorySyncDone`; the batch itself is never published |
 | `events.OfflineSyncPreview/Completed` | bookkeeping for `HistorySyncProgress` |
 | `events.UndecryptableMessage` | emit `IncomingMessage{Type:MessageUnknown}` with `Body:"decryption failed"` |
 | `events.Blocklist` | update `contacts.blocked`, emit `ContactChanged` |
