@@ -27,8 +27,9 @@ type Client struct {
 	// bus is the single fan-out point for every Event; see eventbus.go.
 	bus *eventBus
 
-	mu    sync.Mutex
-	state types.ClientState
+	mu      sync.Mutex
+	state   types.ClientState
+	waiters []*stateWaiter
 }
 
 // New creates a Client from cfg. It returns ErrNoStore if cfg.Store is nil;
@@ -63,25 +64,6 @@ func (c *Client) Config() Config {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.cfg
-}
-
-// State reports the current client state (always safe to call).
-func (c *Client) State() types.ClientState {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.state
-}
-
-// setState applies a transition. Returns false when the target equals the
-// current state, so callers can skip emitting a redundant StateChanged event.
-func (c *Client) setState(s types.ClientState) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.state == s {
-		return false
-	}
-	c.state = s
-	return true
 }
 
 // defaultLogger returns a plain text slog logger on stdout, used when the app
