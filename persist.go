@@ -53,6 +53,12 @@ func (c *Client) persist(ev Event) (Event, bool) {
 			c.cfg.Logger.Warn("store: presence", "user", e.User, "err", err)
 		}
 		return ev, true
+
+	case ContactChanged:
+		if err := foldContact(ctx, st, e); err != nil {
+			c.cfg.Logger.Warn("store: contact", "user", e.User, "err", err)
+		}
+		return ev, true
 	}
 	return ev, true
 }

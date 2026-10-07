@@ -487,16 +487,39 @@ func (s *SQLStore) TouchChat(ctx context.Context, jid types.JID, lastMsg *types.
 		lastJSON = b
 		lastTS = lastMsg.Timestamp.UnixNano()
 	}
+	// The name comes from the contacts table when we already know one: a
+	// chat row's display name is the contact's, and the first message may
+	// arrive after the push name that tells us what it is.
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO chats (jid, name, type, unread, last_message_json, last_ts)
-VALUES (?, '', 0, ?, ?, ?)
+VALUES (?, COALESCE((SELECT name FROM contacts WHERE jid = ?), ''), 0, ?, ?, ?)
 ON CONFLICT(jid) DO UPDATE SET
     unread = MAX(0, chats.unread + excluded.unread),
     last_message_json = COALESCE(excluded.last_message_json, chats.last_message_json),
     last_ts = MAX(excluded.last_ts, chats.last_ts)`,
-		jid.String(), unreadDelta, lastJSON, lastTS)
+		jid.String(), jid.String(), unreadDelta, lastJSON, lastTS)
 	if err != nil {
 		return fmt.Errorf("store: touch chat: %w", err)
+	}
+	return nil
+}
+
+// FillChatName sets a chat's display name only while it is still empty: a
+// chat row is usually born from its first message, and this is how it learns
+// the contact's name when that arrives later. A chat that already has a name
+// (a group subject, a name the user chose) is left alone.
+func (s *SQLStore) FillChatName(ctx context.Context, jid types.JID, name string) error {
+	if err := s.guard(); err != nil {
+		return err
+	}
+	if name == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE chats SET name = ? WHERE jid = ? AND name = ''`,
+		name, jid.String())
+	if err != nil {
+		return fmt.Errorf("store: fill chat name: %w", err)
 	}
 	return nil
 }

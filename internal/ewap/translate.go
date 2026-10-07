@@ -86,9 +86,32 @@ func Translate(raw any) []Event {
 			Online:   !v.Unavailable,
 			LastSeen: v.LastSeen,
 		}}
+	case *events.PushName:
+		return []Event{ContactChanged{User: v.JID, PushName: v.NewPushName}}
+	case *events.UserAbout:
+		return []Event{ContactChanged{User: v.JID, About: v.Status}}
+	case *events.Picture:
+		if v.Remove {
+			return []Event{ContactChanged{User: v.JID, PictureRemoved: true}}
+		}
+		return []Event{ContactChanged{User: v.JID, AvatarID: v.PictureID}}
+	case *events.Blocklist:
+		return translateBlocklist(v)
 	default:
 		return nil
 	}
+}
+
+// translateBlocklist turns one entry per change into one event per change.
+// An "modify" action carries no entries (whatsmeow re-requests the list
+// itself), so it surfaces as no events rather than a bogus refresh.
+func translateBlocklist(v *events.Blocklist) []Event {
+	out := make([]Event, 0, len(v.Changes))
+	for _, ch := range v.Changes {
+		blocked := ch.Action == events.BlocklistChangeActionBlock
+		out = append(out, ContactChanged{User: ch.JID, Blocked: &blocked})
+	}
+	return out
 }
 
 // translateUndecryptable surfaces a message we could not read as a message

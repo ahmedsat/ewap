@@ -218,11 +218,19 @@ type GroupChanged struct {
 	Timestamp    time.Time       `json:"timestamp,omitempty"`
 }
 
-// ContactChanged fires when a cached contact needs refreshing (profile name,
-// avatar, or a new contact appears via a message).
+// ContactChanged fires when a cached contact needs refreshing: a profile
+// name, about text, picture or block state changed (or the contact simply
+// became known through a message or presence). Fields that did not change
+// stay zero, so a handler switches on what it cares about; User alone is
+// enough to refetch the row.
 type ContactChanged struct {
 	eventBase
-	User types.JID `json:"user"`
+	User           types.JID `json:"user"`
+	PushName       string    `json:"push_name,omitempty"`       // new push name
+	About          string    `json:"about,omitempty"`           // new about text ("" means unchanged, not cleared)
+	AvatarID       string    `json:"avatar_id,omitempty"`       // picture now has this id
+	PictureRemoved bool      `json:"picture_removed,omitempty"` // picture was cleared
+	Blocked        *bool     `json:"blocked,omitempty"`         // nil when the block state did not change
 }
 
 // MediaProgress reports transfer progress for uploads/downloads. Direction is
