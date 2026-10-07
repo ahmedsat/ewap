@@ -232,10 +232,14 @@ end, with receipts updating status.
 
 **Steps**
 
-1. `messages.go`:
+1. Message ingest:
    - Normalizer: `events.Message` (with `UnwrapRaw()`) → `types.Message`
      (type detection, body extraction, caption, reply-to, mentions, reactions,
-     view-once, raw JSON). Keep parsing tables in `parse.go`.
+     view-once, raw JSON). Parsing lives in `internal/ewap/parse.go` — the
+     second and only other package allowed to name wire types; the pipeline
+     step that calls it is `persist.go` in the root package.
+   - `messages.go` wires `types.Resolvers` (EditHistory over the store trail,
+     Download stubs until M5).
    - Persistence on ingest (§M3 step 4).
    - **Edit handling:** when `events.Message.IsEdit` is set, transactionally
      (a) insert the *replaced* body into `message_edits` with the next `seq`
