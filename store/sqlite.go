@@ -489,15 +489,17 @@ func (s *SQLStore) TouchChat(ctx context.Context, jid types.JID, lastMsg *types.
 	}
 	// The name comes from the contacts table when we already know one: a
 	// chat row's display name is the contact's, and the first message may
-	// arrive after the push name that tells us what it is.
+	// arrive after the push name that tells us what it is. The type is
+	// derived from the JID, so a group row born from its first message is
+	// not mistaken for a DM.
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO chats (jid, name, type, unread, last_message_json, last_ts)
-VALUES (?, COALESCE((SELECT name FROM contacts WHERE jid = ?), ''), 0, ?, ?, ?)
+VALUES (?, COALESCE((SELECT name FROM contacts WHERE jid = ?), ''), ?, ?, ?, ?)
 ON CONFLICT(jid) DO UPDATE SET
     unread = MAX(0, chats.unread + excluded.unread),
     last_message_json = COALESCE(excluded.last_message_json, chats.last_message_json),
     last_ts = MAX(excluded.last_ts, chats.last_ts)`,
-		jid.String(), jid.String(), unreadDelta, lastJSON, lastTS)
+		jid.String(), jid.String(), int(types.ChatTypeFor(jid)), unreadDelta, lastJSON, lastTS)
 	if err != nil {
 		return fmt.Errorf("store: touch chat: %w", err)
 	}
