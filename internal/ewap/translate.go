@@ -1,0 +1,125 @@
+package ewap
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+// This file is the only one in the whole repository allowed to name whatsmeow
+// event types (AGENTS.md). Everything above it deals in the ewap event union
+// defined in events.go.
+
+// qrTTL is how long a single QR frame should stay on screen before the next
+// one replaces it. whatsmeow rotates through Codes; the phone accepts any
+// frame that has not expired, so showing them in sequence is enough.
+const qrTTL = 20 * time.Second
+
+// BanError carries a temporary ban through DisconnectedEvent.Reason so the
+// lifecycle can land in StateBanned instead of StateDisconnected. It is the
+// one case where a "disconnect" is not retryable, so the reason has to stay
+// structured rather than a string.
+type BanError struct {
+	Reason string
+	Expire time.Duration
+}
+
+func (e *BanError) Error() string {
+	if e.Expire == 0 {
+		return "ewap: temporarily banned: " + e.Reason
+	}
+	return fmt.Sprintf("ewap: temporarily banned for %v: %s", e.Expire, e.Reason)
+}
+
+// ErrStreamReplaced means another device took over the connection. Retrying
+// on this box would just steal the socket back and forth, so the lifecycle
+// treats it as terminal for the reconnect loop.
+var ErrStreamReplaced = errors.New("ewap: stream replaced by another device")
+
+// Translate folds one raw whatsmeow event into zero or more ewap events. It
+// is pure — no I/O, no client state — so the caller decides what anything
+// means (see Client.handleEvents). Unhandled upstream event types return nil
+// and are silently ignored, which is deliberate: whatsmeow emits far more
+// event types than this library surfaces.
+func Translate(raw any) []Event {
+	switch v := raw.(type) {
+	case *events.QR:
+		return translateQR(v)
+	case *events.PairSuccess:
+		return []Event{PairSuccess{Phone: v.ID.User}}
+	case *events.PairError:
+		return []Event{PairFailed{Err: v.Error, Retryable: true}}
+	case *events.Connected:
+		return []Event{ConnectedEvent{}}
+	case *events.Disconnected:
+		return []Event{DisconnectedEvent{}}
+	case *events.LoggedOut:
+		return translateLoggedOut(v)
+	case *events.ConnectFailure:
+		return translateConnectFailure(v)
+	case *events.TemporaryBan:
+		return []Event{DisconnectedEvent{
+			Reason: &BanError{Reason: v.Code.String(), Expire: v.Expire},
+		}}
+	case *events.StreamReplaced:
+		return []Event{DisconnectedEvent{Reason: ErrStreamReplaced}}
+	default:
+		return nil
+	}
+}
+
+// translateQR fans one QR event out into a QRReceived per code, so a client
+// can render the whole rotation (or just the first frame) from the stream.
+func translateQR(v *events.QR) []Event {
+	if len(v.Codes) == 0 {
+		return nil
+	}
+	out := make([]Event, 0, len(v.Codes))
+	for i, code := range v.Codes {
+		out = append(out, QRReceived{QR: PairQR{
+			Code:      code,
+			Index:     i,
+			Count:     len(v.Codes),
+			ExpiresIn: qrTTL,
+		}})
+	}
+	return out
+}
+
+// translateLoggedOut maps a stream:error or connect-time logout. A connect
+// failure that is actually a ban is reported as a ban, not as "logged out",
+// so the client ends up in StateBanned rather than StateLoggedOut.
+func translateLoggedOut(v *events.LoggedOut) []Event {
+	if v.Reason == events.ConnectFailureTempBanned {
+		return []Event{DisconnectedEvent{
+			Reason: &BanError{Reason: v.Reason.String()},
+		}}
+	}
+	reason := "stream:error"
+	if v.OnConnect {
+		reason = "connect failure: " + v.Reason.String()
+	}
+	return []Event{LoggedOutEvent{Reason: reason, Permanent: true}}
+}
+
+// translateConnectFailure maps a rejected connection. 401/403 mean the session
+// is gone (logout); anything else is a plain failed connect.
+func translateConnectFailure(v *events.ConnectFailure) []Event {
+	switch v.Reason {
+	case events.ConnectFailureLoggedOut, events.ConnectFailureMainDeviceGone:
+		return []Event{LoggedOutEvent{
+			Reason:    fmt.Sprintf("connect failure: %s (%s)", v.Reason, v.Message),
+			Permanent: true,
+		}}
+	case events.ConnectFailureTempBanned:
+		return []Event{DisconnectedEvent{
+			Reason: &BanError{Reason: v.Reason.String()},
+		}}
+	default:
+		return []Event{DisconnectedEvent{
+			Reason: fmt.Errorf("ewap: connect failure: %s (%s)", v.Reason, v.Message),
+		}}
+	}
+}
