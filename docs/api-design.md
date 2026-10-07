@@ -286,6 +286,25 @@ func MentionEveryone() SendOption
 func WithDisappearingTimer(d time.Duration) SendOption   // 0 = chat default
 func WithEphemeral(bool) SendOption
 
+// SendParams is the resolved form of a SendOption slice (reply, mentions,
+// timer, ...). Apps never build it: the root client calls ApplySendOptions
+// when it has to move options across the package boundary.
+type SendParams struct {
+    ReplyTo            *MessageID
+    Mentions           []JID
+    MentionEveryone    bool
+    DisappearingTimer  time.Duration
+    Ephemeral          bool
+}
+func ApplySendOptions(opts []SendOption) SendParams
+
+// Mentions are honoured per message. MentionEveryone needs the group roster
+// to expand, which this client does not hold until the group module lands
+// (implementation-plan M7); until then Send rejects it with ErrUnsupported
+// rather than sending a message that mentions nobody.
+// WithEphemeral is a media property, so it is ignored for plain text
+// (incoming ephemeral messages are already reported as Media.Duration).
+
 // MediaSource describes something to attach. Data wins if both are set.
 type MediaSource struct {
     Filename string
@@ -557,13 +576,13 @@ func (c *Client) OnMediaProgress(h func(MediaProgress)) func()
 // Send builds and delivers an outgoing message. It returns once the server has
 // acked it (or ctx is done). Media uploads happen inside, with MediaProgress
 // events emitted as bytes move.
-func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessage, opts ...SendOption) (types.MessageID, error)
+func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessage, opts ...types.SendOption) (types.MessageID, error)
 
 // SendText is the common case.
-func (c *Client) SendText(ctx context.Context, chat types.JID, text string, opts ...SendOption) (types.MessageID, error)
+func (c *Client) SendText(ctx context.Context, chat types.JID, text string, opts ...types.SendOption) (types.MessageID, error)
 
 // SendMedia uploads the primary attachment (and optional caption) then sends.
-func (c *Client) SendMedia(ctx context.Context, chat types.JID, m *types.MediaSource, opts ...SendOption) (types.MessageID, error)
+func (c *Client) SendMedia(ctx context.Context, chat types.JID, m *types.MediaSource, opts ...types.SendOption) (types.MessageID, error)
 
 // --- message operations ---
 func (c *Client) SendReaction(ctx context.Context, chat types.JID, msgID types.MessageID, emoji string) error              // "" removes
@@ -631,7 +650,7 @@ A compact, safe subset — enough for chat apps, intentionally not the full
 commmunity surface.
 
 ```go
-func (c *Client) CreateGroup(ctx context.Context, subject string, participants []types.JID, opts ...SendOption) (types.JID, error)
+func (c *Client) CreateGroup(ctx context.Context, subject string, participants []types.JID, opts ...types.SendOption) (types.JID, error)
 func (c *Client) GetGroupInfo(ctx context.Context, group types.JID) (*types.GroupInfo, error)
 func (c *Client) AddParticipants(ctx context.Context, group types.JID, ids []types.JID) error
 func (c *Client) RemoveParticipants(ctx context.Context, group types.JID, ids []types.JID) error
@@ -744,6 +763,7 @@ var (
     ErrInvalidJID      = errors.New("ewap: invalid JID")
     ErrStoreClosed     = errors.New("ewap: store is closed")
     ErrClientStopped   = errors.New("ewap: client is stopped")
+    ErrUnsupported     = errors.New("ewap: not supported by this client")
 )
 ```
 
