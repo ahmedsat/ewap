@@ -17,6 +17,8 @@ import (
 	"go.mau.fi/whatsmeow"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -448,6 +450,83 @@ func (f *Fake) EmitBlocklistChange(user string, blocked bool) {
 	f.Emit(&events.Blocklist{
 		Changes: []events.BlocklistChange{{JID: parseJID(user), Action: action}},
 	})
+}
+
+// HistorySeed describes one conversation inside a fake history-sync chunk.
+type HistorySeed struct {
+	Chat     string // JID of the conversation
+	Sender   string // sender of the lines below when FromMe is false
+	Name     string // group subject / contact name the chunk carries
+	Unread   int
+	Pinned   bool
+	Messages []HistoryLine
+}
+
+// HistoryLine is one historical message.
+type HistoryLine struct {
+	ID     string
+	FromMe bool
+	Body   string
+	At     time.Time
+}
+
+// EmitHistorySync delivers one history-sync chunk carrying the given
+// conversations, the way the phone sends a restore after pairing.
+func (f *Fake) EmitHistorySync(seeds ...HistorySeed) {
+	f.EmitHistorySyncWithNames(nil, seeds...)
+}
+
+// EmitHistorySyncWithNames is EmitHistorySync plus the contact names a
+// restore can carry alongside the messages.
+func (f *Fake) EmitHistorySyncWithNames(names map[string]string, seeds ...HistorySeed) {
+	convs := make([]*waHistorySync.Conversation, 0, len(seeds))
+	for _, seed := range seeds {
+		conv := &waHistorySync.Conversation{ID: proto.String(seed.Chat)}
+		if seed.Name != "" {
+			conv.Name = proto.String(seed.Name)
+		}
+		if seed.Unread > 0 {
+			conv.UnreadCount = proto.Uint32(uint32(seed.Unread))
+		}
+		if seed.Pinned {
+			conv.Pinned = proto.Uint32(1)
+		}
+		for _, line := range seed.Messages {
+			at := line.At
+			if at.IsZero() {
+				at = time.Now().UTC()
+			}
+			key := &waCommon.MessageKey{
+				RemoteJID: proto.String(seed.Chat),
+				FromMe:    proto.Bool(line.FromMe),
+				ID:        proto.String(line.ID),
+			}
+			if !line.FromMe && seed.Sender != "" {
+				key.Participant = proto.String(seed.Sender)
+			}
+			conv.Messages = append(conv.Messages, &waHistorySync.HistorySyncMsg{
+				Message: &waWeb.WebMessageInfo{
+					Key:              key,
+					Message:          &waE2E.Message{Conversation: proto.String(line.Body)},
+					MessageTimestamp: proto.Uint64(uint64(at.Unix())),
+				},
+			})
+			conv.LastMsgTimestamp = proto.Uint64(uint64(at.Unix()))
+		}
+		convs = append(convs, conv)
+	}
+	var pushnames []*waHistorySync.Pushname
+	for jid, name := range names {
+		pushnames = append(pushnames, &waHistorySync.Pushname{
+			ID:       proto.String(jid),
+			Pushname: proto.String(name),
+		})
+	}
+	f.Emit(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType:      waHistorySync.HistorySync_FULL.Enum(),
+		Conversations: convs,
+		Pushnames:     pushnames,
+	}})
 }
 
 // EmitPresence pretends the user came online (or went away).

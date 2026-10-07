@@ -16,6 +16,7 @@ var (
 	histChatB = mustJID("15550000002@s.whatsapp.net")
 	histChatC = mustJID("15550000003@s.whatsapp.net")
 	histPeer  = mustJID("15550000099@s.whatsapp.net")
+	histGroup = mustJID("120363098765432100@g.us")
 )
 
 // seedConversation fills three chats with timestamps the tests can reason
