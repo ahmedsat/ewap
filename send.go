@@ -38,10 +38,11 @@ func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessa
 	if tr == nil {
 		return "", ErrNotConnected
 	}
-	if len(m.Attachments) > 0 {
-		// Attachments need the upload pipeline; the sentinel is the one apps
-		// already handle for media failures.
-		return "", fmt.Errorf("ewap: attachments: %w", ErrMediaUpload)
+	if len(m.Attachments) > 1 {
+		// WhatsApp carries one attachment per message. Sending several would
+		// mean several messages, and Send returns a single id — say no
+		// instead of pretending otherwise.
+		return "", fmt.Errorf("ewap: %d attachments: %w", len(m.Attachments), ErrUnsupported)
 	}
 	params := types.ApplySendOptions(opts)
 	if params.MentionEveryone {
@@ -57,7 +58,7 @@ func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessa
 		}
 	}
 
-	msg, err := c.buildOutgoing(ctx, chat, m, params)
+	msg, media, err := c.buildOutgoing(ctx, chat, m, params)
 	if err != nil {
 		return "", err
 	}
@@ -70,7 +71,7 @@ func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessa
 	if sentAt.IsZero() {
 		sentAt = time.Now().UTC()
 	}
-	c.recordOutgoing(ctx, chat, m, params, c.outgoingSender(resp.Sender, chat), id, sentAt)
+	c.recordOutgoing(ctx, chat, m, params, c.outgoingSender(resp.Sender, chat), id, sentAt, media)
 	return id, nil
 }
 
@@ -83,8 +84,18 @@ func (c *Client) SendText(ctx context.Context, chat types.JID, text string, opts
 // reply or a mention has to travel as ExtendedTextMessage (ContextInfo only
 // exists there), which is why the plain Conversation path is kept for the
 // simple case.
-func (c *Client) buildOutgoing(ctx context.Context, chat types.JID, m types.OutgoingMessage, params types.SendParams) (*waE2E.Message, error) {
+func (c *Client) buildOutgoing(ctx context.Context, chat types.JID, m types.OutgoingMessage, params types.SendParams) (*waE2E.Message, *types.Media, error) {
 	ci := c.outgoingContextInfo(ctx, chat, params)
+
+	if len(m.Attachments) == 1 {
+		// The text, when present, is the caption: that is how WhatsApp has
+		// always treated a message with both.
+		up, err := c.prepareUpload(ctx, m.Attachments[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		return up.mediaMessage(m.Text, ci), up.mediaRecord(m.Text), nil
+	}
 
 	switch {
 	case m.Location != nil:
@@ -99,19 +110,19 @@ func (c *Client) buildOutgoing(ctx context.Context, chat types.JID, m types.Outg
 			lm.URL = proto.String(m.Location.URL)
 		}
 		lm.ContextInfo = ci
-		return &waE2E.Message{LocationMessage: lm}, nil
+		return &waE2E.Message{LocationMessage: lm}, nil, nil
 
 	case m.Text != "":
 		if ci == nil {
-			return &waE2E.Message{Conversation: proto.String(m.Text)}, nil
+			return &waE2E.Message{Conversation: proto.String(m.Text)}, nil, nil
 		}
 		return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 			Text:        proto.String(m.Text),
 			ContextInfo: ci,
-		}}, nil
+		}}, nil, nil
 
 	default:
-		return nil, errNothingToSend
+		return nil, nil, errNothingToSend
 	}
 }
 
@@ -148,7 +159,7 @@ func (c *Client) outgoingContextInfo(ctx context.Context, chat types.JID, params
 
 // recordOutgoing stores a message we just handed to the server, so the chat
 // shows it without waiting for an echo from the network.
-func (c *Client) recordOutgoing(ctx context.Context, chat types.JID, m types.OutgoingMessage, params types.SendParams, sender types.JID, id types.MessageID, sentAt time.Time) {
+func (c *Client) recordOutgoing(ctx context.Context, chat types.JID, m types.OutgoingMessage, params types.SendParams, sender types.JID, id types.MessageID, sentAt time.Time, media *types.Media) {
 	st := c.cfg.Store
 	if st == nil {
 		return
@@ -164,8 +175,16 @@ func (c *Client) recordOutgoing(ctx context.Context, chat types.JID, m types.Out
 		Status:    types.StatusSent,
 		ReplyTo:   params.ReplyTo,
 		Mentions:  params.Mentions,
+		Media:     media,
 	}
-	if m.Location != nil {
+	switch {
+	case media != nil:
+		// A file without a caption has no body: the chat renders it from the
+		// type, and inventing a line from the file name would show text the
+		// sender never wrote.
+		msg.Type = kindToType(media.Kind)
+		msg.Body = media.Caption
+	case m.Location != nil:
 		msg.Type = types.MessageLocation
 		msg.Location = m.Location
 		msg.Body = m.Location.Name
