@@ -154,7 +154,7 @@ func (c *Client) Start(ctx context.Context) error {
 
 	go c.reconnectLoop(c.bgCtx, c.reconnectCh)
 
-	if !c.session {
+	if !c.hasSession() {
 		// Unpaired: the socket is up and the QR dance is the rest of the
 		// story, so Start has done its job.
 		return nil
