@@ -229,7 +229,9 @@ func (b *eventBus) dispatch(ev Event) {
 }
 
 // shutdown stops dispatch and closes every subscription channel so range
-// loops in apps terminate. Subscriptions created afterwards close at once.
+// loops in apps terminate (docs/api-design.md §7.1). Handlers registered
+// through On are kept: Restart re-arms them, only subscriptions have to be
+// created again.
 func (b *eventBus) shutdown() {
 	b.mu.Lock()
 	b.closed = true
@@ -237,13 +239,22 @@ func (b *eventBus) shutdown() {
 	for s := range b.subs {
 		subs = append(subs, s)
 	}
-	b.handlers = nil
 	b.mu.Unlock()
 
 	for _, s := range subs {
 		s.Close()
 	}
 	b.logDrops()
+}
+
+// reopen re-arms the bus after shutdown. Existing subscriptions stay closed
+// (their channels are gone); new Subscribe calls work again. The dropped
+// counter is deliberately preserved — it measures the lifetime of the client,
+// not of one connection.
+func (b *eventBus) reopen() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = false
 }
 
 // countDrop records one discarded event and repeats the warning periodically.
