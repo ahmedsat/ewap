@@ -114,6 +114,16 @@ func (s *SQLStore) Device() *waStore.Device {
 	return s.device
 }
 
+// ClearDevice forgets the cached session (after Logout). whatsmeow already
+// deleted its rows; this only stops the store from handing the same stale
+// pointer back to the next Start.
+func (s *SQLStore) ClearDevice() {
+	if s == nil {
+		return
+	}
+	s.device = nil
+}
+
 // NewDevice builds an unsaved device for the pairing handshake (M2). Nothing
 // hits the database until SaveDevice is called after a successful pair.
 func (s *SQLStore) NewDevice() *waStore.Device { return s.container.NewDevice() }
