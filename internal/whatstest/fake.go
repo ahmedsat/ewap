@@ -65,7 +65,65 @@ type Fake struct {
 	ReadReceipts [][]types.MessageID
 	// DisappearingTimers records SetDisappearingTimer calls.
 	DisappearingTimers []time.Duration
-	nextSend           int
+
+	// GroupCalls records every group administration call, in order.
+	GroupCalls []GroupCall
+	// GroupErr, when set, is returned by every group call.
+	GroupErr error
+	// InviteLink is what GetGroupInviteLink hands back.
+	InviteLink string
+	// CreatedGroup / JoinedGroup are the JIDs those calls report (zero
+	// means "make one up").
+	CreatedGroup types.JID
+	JoinedGroup  types.JID
+	groupInfo    *GroupInfo
+
+	// Presences records SendPresence, Subscribed records SubscribePresence
+	// and ChatStates records SendChatPresence, in call order.
+	Presences  []types.Presence
+	Subscribed []types.JID
+	ChatStates []ChatState
+
+	nextSend int
+}
+
+// GroupCall is one recorded group administration call. Action is the verb
+// ("create", "info", "add", "subject", ...), Arg carries the string
+// argument (subject/topic/link code) and IDs the participants.
+type GroupCall struct {
+	Action string
+	Group  types.JID
+	Arg    string
+	IDs    []types.JID
+}
+
+// ChatState is one recorded SendChatPresence: which chat, what state, what
+// media kind ("", i.e. text, from ewap's SetTyping).
+type ChatState struct {
+	Chat  types.JID
+	State types.ChatPresence
+	Media types.ChatPresenceMedia
+}
+
+// GroupMember is one roster entry of a canned GetGroupInfo answer.
+type GroupMember struct {
+	JID        string
+	Admin      bool
+	SuperAdmin bool
+	Name       string
+}
+
+// GroupInfo is the canned GetGroupInfo answer, in test vocabulary rather
+// than whatsmeow's (tests outside internal/ must not name upstream types).
+type GroupInfo struct {
+	Subject              string
+	Topic                string
+	Owner                string
+	Locked               bool
+	Announce             bool
+	Created              time.Time
+	ParticipantVersionID string
+	Participants         []GroupMember
 }
 
 // SentUpload is one recorded Upload: what left the device and as what kind.
@@ -206,6 +264,178 @@ func (f *Fake) SetDisappearingTimer(_ context.Context, _ types.JID, timer time.D
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.DisappearingTimers = append(f.DisappearingTimers, timer)
+	return nil
+}
+
+// SetGroupInfo installs the canned answer for GetGroupInfo.
+func (f *Fake) SetGroupInfo(g GroupInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.groupInfo = &g
+}
+
+// CreateGroup records the request and invents a group JID.
+func (f *Fake) CreateGroup(_ context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return nil, f.GroupErr
+	}
+	jid := f.CreatedGroup
+	if jid.IsEmpty() {
+		jid = types.NewJID("120363000000000001", types.GroupServer)
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "create", Group: jid, Arg: req.Name, IDs: req.Participants})
+	return &types.GroupInfo{JID: jid, GroupName: types.GroupName{Name: req.Name}}, nil
+}
+
+// GetGroupInfo records the call and returns the canned roster.
+func (f *Fake) GetGroupInfo(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "info", Group: jid})
+	if f.GroupErr != nil {
+		return nil, f.GroupErr
+	}
+	info := &types.GroupInfo{JID: jid}
+	if f.groupInfo != nil {
+		canned := *f.groupInfo
+		info.GroupName = types.GroupName{Name: canned.Subject}
+		info.GroupTopic = types.GroupTopic{Topic: canned.Topic}
+		info.GroupLocked = types.GroupLocked{IsLocked: canned.Locked}
+		info.GroupAnnounce = types.GroupAnnounce{IsAnnounce: canned.Announce}
+		info.GroupCreated = canned.Created
+		info.ParticipantVersionID = canned.ParticipantVersionID
+		if canned.Owner != "" {
+			info.OwnerJID = parseJID(canned.Owner)
+		}
+		for _, m := range canned.Participants {
+			info.Participants = append(info.Participants, types.GroupParticipant{
+				JID:          parseJID(m.JID),
+				IsAdmin:      m.Admin,
+				IsSuperAdmin: m.SuperAdmin,
+				DisplayName:  m.Name,
+			})
+		}
+		info.ParticipantCount = len(info.Participants)
+	}
+	return info, nil
+}
+
+// UpdateGroupParticipants records add/remove/promote/demote requests.
+func (f *Fake) UpdateGroupParticipants(_ context.Context, jid types.JID, ids []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return nil, f.GroupErr
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: string(action), Group: jid, IDs: append([]types.JID(nil), ids...)})
+	return nil, nil
+}
+
+// SetGroupName records a subject change.
+func (f *Fake) SetGroupName(_ context.Context, jid types.JID, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return f.GroupErr
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "subject", Group: jid, Arg: name})
+	return nil
+}
+
+// SetGroupTopic records a topic change.
+func (f *Fake) SetGroupTopic(_ context.Context, jid types.JID, _, _, topic string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return f.GroupErr
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "topic", Group: jid, Arg: topic})
+	return nil
+}
+
+// SetGroupPhoto records a photo change and reports a picture id (or
+// "remove" for a nil avatar, like the real transport).
+func (f *Fake) SetGroupPhoto(_ context.Context, jid types.JID, avatar []byte) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return "", f.GroupErr
+	}
+	action := "photo"
+	if avatar == nil {
+		action = "photo_remove"
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: action, Group: jid})
+	if avatar == nil {
+		return "remove", nil
+	}
+	return fmt.Sprintf("fake-picture-%d", len(f.GroupCalls)), nil
+}
+
+// GetGroupInviteLink records the call and returns the configured link.
+func (f *Fake) GetGroupInviteLink(_ context.Context, jid types.JID, _ bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return "", f.GroupErr
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "invite_link", Group: jid})
+	link := f.InviteLink
+	if link == "" {
+		link = "https://chat.whatsapp.com/fake-invite"
+	}
+	return link, nil
+}
+
+// JoinGroupWithLink records the code and returns the group we "joined".
+func (f *Fake) JoinGroupWithLink(_ context.Context, code string) (types.JID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return types.JID{}, f.GroupErr
+	}
+	jid := f.JoinedGroup
+	if jid.IsEmpty() {
+		jid = types.NewJID("120363000000000002", types.GroupServer)
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "join", Arg: code})
+	return jid, nil
+}
+
+// LeaveGroup records the departure.
+func (f *Fake) LeaveGroup(_ context.Context, jid types.JID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GroupErr != nil {
+		return f.GroupErr
+	}
+	f.GroupCalls = append(f.GroupCalls, GroupCall{Action: "leave", Group: jid})
+	return nil
+}
+
+// SendPresence records the published presence state.
+func (f *Fake) SendPresence(_ context.Context, state types.Presence) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Presences = append(f.Presences, state)
+	return nil
+}
+
+// SubscribePresence records who we asked the server to watch.
+func (f *Fake) SubscribePresence(_ context.Context, jid types.JID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Subscribed = append(f.Subscribed, jid)
+	return nil
+}
+
+// SendChatPresence records the chat-state node we would have sent.
+func (f *Fake) SendChatPresence(_ context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ChatStates = append(f.ChatStates, ChatState{Chat: jid, State: state, Media: media})
 	return nil
 }
 
@@ -529,6 +759,60 @@ func (f *Fake) EmitHistorySyncWithNames(names map[string]string, seeds ...Histor
 	}})
 }
 
+// GroupChange describes one canned group metadata change for
+// EmitGroupChange: a single group node can carry several of these fields at
+// once, and the translation fans them out into one event per change.
+type GroupChange struct {
+	Group    string
+	Sender   string
+	Subject  string
+	Topic    string
+	Join     []string
+	Leave    []string
+	Promote  []string
+	Demote   []string
+	Settings bool // a locked/announce/disappearing flag moved
+	At       time.Time
+}
+
+// EmitGroupChange delivers one group metadata event.
+func (f *Fake) EmitGroupChange(ch GroupChange) {
+	evt := &events.GroupInfo{
+		JID:       parseJID(ch.Group),
+		Timestamp: ch.At,
+	}
+	if ch.Sender != "" {
+		sender := parseJID(ch.Sender)
+		evt.Sender = &sender
+	}
+	if ch.Subject != "" {
+		evt.Name = &types.GroupName{Name: ch.Subject}
+	}
+	if ch.Topic != "" {
+		evt.Topic = &types.GroupTopic{Topic: ch.Topic}
+	}
+	evt.Join = parseJIDs(ch.Join)
+	evt.Leave = parseJIDs(ch.Leave)
+	evt.Promote = parseJIDs(ch.Promote)
+	evt.Demote = parseJIDs(ch.Demote)
+	if ch.Settings {
+		evt.Announce = &types.GroupAnnounce{IsAnnounce: true}
+	}
+	f.Emit(evt)
+}
+
+// EmitJoinedGroup pretends we were added to (or created) a group. reason is
+// what whatsmeow would have seen on the wire ("invite" for link joins).
+func (f *Fake) EmitJoinedGroup(group, sender, reason string) {
+	evt := &events.JoinedGroup{Reason: reason}
+	evt.JID = parseJID(group)
+	if sender != "" {
+		s := parseJID(sender)
+		evt.Sender = &s
+	}
+	f.Emit(evt)
+}
+
 // EmitPresence pretends the user came online (or went away).
 func (f *Fake) EmitPresence(user string, online bool, lastSeen time.Time) {
 	f.Emit(&events.Presence{
@@ -559,6 +843,18 @@ func messageInfo(chat, sender, id string) types.MessageInfo {
 		ID:            types.MessageID(id),
 		Timestamp:     time.Now().UTC(),
 	}
+}
+
+// parseJIDs parses a list, dropping entries that do not parse.
+func parseJIDs(ss []string) []types.JID {
+	var out []types.JID
+	for _, s := range ss {
+		if s == "" {
+			continue
+		}
+		out = append(out, parseJID(s))
+	}
+	return out
 }
 
 // parseJID parses a full JID; a bare phone number is accepted for the

@@ -9,6 +9,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
+	waTypes "go.mau.fi/whatsmeow/types"
 
 	"github.com/ahmedsat/ewap/internal/whatslog"
 	"github.com/ahmedsat/ewap/types"
@@ -51,6 +52,25 @@ type transport interface {
 	// DownloadMedia fetches and decrypts a remote attachment described by
 	// the credentials stored on the message.
 	DownloadMedia(ctx context.Context, media *types.Media) ([]byte, error)
+
+	// Group administration. The signatures deliberately match whatsmeow's
+	// so the embedded client satisfies them without adapter shims; the
+	// flattened types.GroupInfo apps see is built in groups.go, and the
+	// raw upstream struct never leaves this package.
+	CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*waTypes.GroupInfo, error)
+	GetGroupInfo(ctx context.Context, jid types.JID) (*waTypes.GroupInfo, error)
+	UpdateGroupParticipants(ctx context.Context, jid types.JID, participants []types.JID, action whatsmeow.ParticipantChange) ([]waTypes.GroupParticipant, error)
+	SetGroupName(ctx context.Context, jid types.JID, name string) error
+	SetGroupTopic(ctx context.Context, jid types.JID, previousID, newID, topic string) error
+	SetGroupPhoto(ctx context.Context, jid types.JID, avatar []byte) (string, error)
+	GetGroupInviteLink(ctx context.Context, jid types.JID, reset bool) (string, error)
+	JoinGroupWithLink(ctx context.Context, code string) (types.JID, error)
+	LeaveGroup(ctx context.Context, jid types.JID) error
+
+	// Presence and chat state.
+	SendPresence(ctx context.Context, state waTypes.Presence) error
+	SubscribePresence(ctx context.Context, jid types.JID) error
+	SendChatPresence(ctx context.Context, jid types.JID, state waTypes.ChatPresence, media waTypes.ChatPresenceMedia) error
 }
 
 // waTransport adapts *whatsmeow.Client to transport.
