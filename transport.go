@@ -2,6 +2,7 @@ package ewap
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -43,6 +44,13 @@ type transport interface {
 	// MarkRead acknowledges messages. whatsmeow's version takes an optional
 	// receipt-type override we never need, so the adapter narrows it.
 	MarkRead(ctx context.Context, ids []types.MessageID, timestamp time.Time, chat, sender types.JID) error
+
+	// Upload encrypts and uploads a blob, returning the CDN credentials the
+	// receiver needs. kind is the ewap media kind ("image", "video", ...).
+	Upload(ctx context.Context, plaintext []byte, kind string) (whatsmeow.UploadResponse, error)
+	// DownloadMedia fetches and decrypts a remote attachment described by
+	// the credentials stored on the message.
+	DownloadMedia(ctx context.Context, media *types.Media) ([]byte, error)
 }
 
 // waTransport adapts *whatsmeow.Client to transport.
@@ -64,6 +72,47 @@ func (t waTransport) RemoveEventHandler(id uint32) {
 // MarkRead narrows the upstream variadic signature (see the interface).
 func (t waTransport) MarkRead(ctx context.Context, ids []types.MessageID, ts time.Time, chat, sender types.JID) error {
 	return t.Client.MarkRead(ctx, ids, ts, chat, sender)
+}
+
+// mediaTypeFor maps the public kind name onto whatsmeow's key names. The
+// key name decides how the media key is derived, so a wrong guess here would
+// produce a file nobody can decrypt.
+func mediaTypeFor(kind string) (whatsmeow.MediaType, error) {
+	switch kind {
+	case "image", "sticker": // upstream derives sticker keys from the image key
+		return whatsmeow.MediaImage, nil
+	case "video":
+		return whatsmeow.MediaVideo, nil
+	case "audio":
+		return whatsmeow.MediaAudio, nil
+	case "document":
+		return whatsmeow.MediaDocument, nil
+	default:
+		return "", fmt.Errorf("ewap: media kind %q: %w", kind, ErrUnsupported)
+	}
+}
+
+// Upload encrypts and uploads through whatsmeow.
+func (t waTransport) Upload(ctx context.Context, plaintext []byte, kind string) (whatsmeow.UploadResponse, error) {
+	mt, err := mediaTypeFor(kind)
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	return t.Client.Upload(ctx, plaintext, mt)
+}
+
+// DownloadMedia fetches the attachment by its stored path and keys.
+func (t waTransport) DownloadMedia(ctx context.Context, media *types.Media) ([]byte, error) {
+	mt, err := mediaTypeFor(media.Kind)
+	if err != nil {
+		return nil, err
+	}
+	// mmsType is derivable from the key name upstream; allowNoHash stays
+	// false so a corrupt record fails instead of downloading junk.
+	return t.Client.DownloadMediaWithPath(
+		ctx, media.DirectPath, media.FileEncSHA256, media.FileSHA256,
+		media.MediaKey, mt, "", false,
+	)
 }
 
 // PairWithCode maps to whatsmeow's PairPhone. showPushNotification is true

@@ -7,7 +7,9 @@
 package whatstest
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sync"
 	"time"
@@ -19,6 +21,8 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 
 	"google.golang.org/protobuf/proto"
+
+	ewtypes "github.com/ahmedsat/ewap/types"
 )
 
 // Fake is the transport double. The zero value is not usable; call New.
@@ -43,6 +47,16 @@ type Fake struct {
 
 	// SendErr is returned by SendMessage when set.
 	SendErr error
+	// UploadErr is returned by Upload when set.
+	UploadErr error
+	// DownloadErr is returned by DownloadMedia when set.
+	DownloadErr error
+	// Uploads records every uploaded blob with its kind.
+	Uploads []SentUpload
+	// Downloads counts DownloadMedia calls (the cache tests assert on it).
+	Downloads int
+	// DownloadData is what DownloadMedia returns.
+	DownloadData []byte
 	// Sent records every SendMessage call, in order.
 	Sent []SentMessage
 	// ReadReceipts records the message ids passed to MarkRead.
@@ -50,6 +64,12 @@ type Fake struct {
 	// DisappearingTimers records SetDisappearingTimer calls.
 	DisappearingTimers []time.Duration
 	nextSend           int
+}
+
+// SentUpload is one recorded Upload: what left the device and as what kind.
+type SentUpload struct {
+	Data []byte
+	Kind string
 }
 
 // SentMessage is one recorded SendMessage: where it went, what it carried,
@@ -145,6 +165,38 @@ func (f *Fake) SendMessage(_ context.Context, to types.JID, msg *waE2E.Message, 
 	id := types.MessageID(fmt.Sprintf("FAKE-%04d", f.nextSend))
 	f.Sent = append(f.Sent, SentMessage{Chat: to, Msg: msg, ID: id})
 	return whatsmeow.SendResponse{ID: id, Timestamp: time.Now().UTC()}, nil
+}
+
+// Upload records the blob and hands back plausible CDN credentials: the
+// content hash really is the hash of the bytes, so a test can verify what
+// it would later download against.
+func (f *Fake) Upload(_ context.Context, plaintext []byte, kind string) (whatsmeow.UploadResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.UploadErr != nil {
+		return whatsmeow.UploadResponse{}, f.UploadErr
+	}
+	sum := sha256.Sum256(plaintext)
+	f.Uploads = append(f.Uploads, SentUpload{Data: append([]byte(nil), plaintext...), Kind: kind})
+	return whatsmeow.UploadResponse{
+		URL:           "https://mmg.whatsapp.net/fake",
+		DirectPath:    fmt.Sprintf("/v/fake-%d", len(f.Uploads)),
+		MediaKey:      bytes.Repeat([]byte{0x0a}, 32),
+		FileSHA256:    sum[:],
+		FileEncSHA256: bytes.Repeat([]byte{0x0b}, 32),
+		FileLength:    uint64(len(plaintext)),
+	}, nil
+}
+
+// DownloadMedia records the call and returns the canned payload.
+func (f *Fake) DownloadMedia(_ context.Context, media *ewtypes.Media) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Downloads++
+	if f.DownloadErr != nil {
+		return nil, f.DownloadErr
+	}
+	return append([]byte(nil), f.DownloadData...), nil
 }
 
 // SetDisappearingTimer records the requested timer.
@@ -265,6 +317,26 @@ func (f *Fake) EmitTextMessage(chat, sender, id, text string) {
 	f.Emit(&events.Message{
 		Info:    messageInfo(chat, sender, id),
 		Message: &waE2E.Message{Conversation: proto.String(text)},
+	})
+}
+
+// EmitImageMessage pretends an image arrived, carrying the credentials a
+// later download needs. data is the plaintext the message claims to hold;
+// its hash becomes the stored FileSHA256 so tests can tie ingest to download.
+func (f *Fake) EmitImageMessage(chat, sender, id, caption, directPath string, data []byte) {
+	sum := sha256.Sum256(data)
+	f.Emit(&events.Message{
+		Info: messageInfo(chat, sender, id),
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Mimetype:      proto.String("image/jpeg"),
+			Caption:       proto.String(caption),
+			FileLength:    proto.Uint64(uint64(len(data))),
+			DirectPath:    proto.String(directPath),
+			MediaKey:      bytes.Repeat([]byte{0x0a}, 32),
+			FileSHA256:    sum[:],
+			FileEncSHA256: bytes.Repeat([]byte{0x0b}, 32),
+			JPEGThumbnail: []byte{0xff, 0xd8, 0xff, 0xd9},
+		}},
 	})
 }
 
