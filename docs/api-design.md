@@ -239,7 +239,10 @@ type Location struct {
 }
 
 // Media is lazy: bytes are only fetched when Download* is called, which lets
-// chat lists and previews stay cheap.
+// chat lists and previews stay cheap. The CDN fields are what make that
+// possible — they are persisted with the message (and are present on
+// outgoing records too), so a download works hours after the event that
+// carried them.
 type Media struct {
     Kind        string // "image" | "video" | "audio" | "document" | "sticker"
     MimeType    string
@@ -248,21 +251,36 @@ type Media struct {
     Caption     string
     Duration    time.Duration
     Width, Height int
-    Thumbnail   []byte // small JPEG/webp preview; may be empty
+    Thumbnail   []byte // small JPEG/webp preview; may be empty; stored in media_json
+
+    // CDN credentials, filled at ingest (and at upload for outgoing media).
+    DirectPath   string // relative path on WhatsApp's CDN
+    MediaKey     []byte // AES key for the encrypted blob
+    FileSHA256   []byte // hash of the plaintext
+    FileEncSHA256 []byte // hash of the encrypted blob
 }
 ```
 
 Media download lives on `Message` because only the message knows its keys:
 
 ```go
-// Download returns a reader for the decrypted media. The caller must close it.
-// It is safe to call multiple times; each call downloads fresh unless the
-// caller manages its own cache.
+// Download returns a reader for the decrypted media. The caller must close
+// it. The client's disk cache is checked first: a message whose bytes are
+// already cached never touches the network, so scrolling back through a
+// history is cheap and a stopped client still serves what it has (a cold
+// download on a stopped client fails with ErrNotConnected). Each network
+// fetch emits MediaProgress{Direction:"download"} events.
+// A message with no CDN credentials fails with ErrMediaDownload.
 func (m *Message) Download(ctx context.Context) (io.ReadCloser, error)
 
 // DownloadToFile writes the media to path (creating parents) and returns it.
 // Convenience for desktop/CLI apps.
 func (m *Message) DownloadToFile(ctx context.Context, path string) (string, error)
+
+// DownloadToCache materializes the file under Config.MediaCacheDir, keyed by
+// the message ID, and returns its path — the call image viewers and file
+// browsers want: one stable path, no re-download on the second call.
+func (m *Message) DownloadToCache(ctx context.Context) (string, error)
 
 // EditHistory returns every previous version of this message (oldest first).
 // It never blocks on the network — the trail lives in the store. When the
@@ -339,6 +357,10 @@ type Config struct {
     Reconnect ReconnectPolicy
     MediaCacheDir string    // default "media/" under the store's directory
     MaxUploadSize int64     // default 100 << 20 (100 MiB)
+    // MediaCacheMaxBytes caps the download cache; the oldest files are
+    // deleted once it is exceeded. Default 512 << 20 (512 MiB); a negative
+    // value disables eviction.
+    MediaCacheMaxBytes int64
 }
 
 // ReconnectPolicy tunes the automatic reconnection loop.
@@ -357,6 +379,7 @@ func WithLogger(l *slog.Logger) ClientOption
 func WithReconnect(p ReconnectPolicy) ClientOption
 func WithMediaCache(dir string) ClientOption
 func WithMaxUpload(n int64) ClientOption
+func WithMediaCacheMax(n int64) ClientOption
 
 // NewSQLiteClient is the one-liner: open/create the store and build a Client.
 // dbPath may be ":memory:" for tests.
@@ -581,7 +604,10 @@ func (c *Client) Send(ctx context.Context, chat types.JID, m types.OutgoingMessa
 // SendText is the common case.
 func (c *Client) SendText(ctx context.Context, chat types.JID, text string, opts ...types.SendOption) (types.MessageID, error)
 
-// SendMedia uploads the primary attachment (and optional caption) then sends.
+// SendMedia uploads the single attachment and sends it. OutgoingMessage.Text
+// (here: the caption) may be empty; the kind and mime type come from the
+// source's filename, then its bytes. WhatsApp carries one attachment per
+// message, so a second entry is ErrUnsupported rather than a second send.
 func (c *Client) SendMedia(ctx context.Context, chat types.JID, m *types.MediaSource, opts ...types.SendOption) (types.MessageID, error)
 
 // --- message operations ---
@@ -601,8 +627,10 @@ func (c *Client) SubscribePresence(ctx context.Context, user types.JID) error
 ```
 
 **Errors you may receive from senders:** `ErrNotConnected`,
-`ErrMediaTooLarge`, `ErrMediaUpload`, `ErrChatNotFound`, or wrapped transport
-errors. A `MessageStatus`-style audit is out of scope; `Send` ack *is* the
+`ErrMediaTooLarge`, `ErrMediaUpload`, `ErrUnsupported` (several attachments),
+`ErrChatNotFound`, or wrapped transport errors. Uploads emit
+`MediaProgress{Direction:"upload"}` from 0 to Total; the final event always
+has `Transfer == Total`, so a UI can just render the last one. A `MessageStatus`-style audit is out of scope; `Send` ack *is* the
 success signal, and later `Receipt` events deliver read/played state.
 
 ---
@@ -764,6 +792,7 @@ var (
     ErrStoreClosed     = errors.New("ewap: store is closed")
     ErrClientStopped   = errors.New("ewap: client is stopped")
     ErrUnsupported     = errors.New("ewap: not supported by this client")
+    ErrNoStore         = errors.New("ewap: a store is required")
 )
 ```
 

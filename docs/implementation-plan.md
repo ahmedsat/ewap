@@ -289,19 +289,27 @@ local cache.
 
 1. `media.go`:
    - Attachment detection from `events.Message` fields (image, video, audio,
-     document, sticker, contact, location) into `types.Media` + `Message.Type`.
+     document, sticker, contact, location) into `types.Media` + `Message.Type`
+     — as in M4 this lives in the ingest normalizer `internal/ewap/parse.go`,
+     because that is where the payload is already being read; `media.go` only
+     handles the outgoing side.
    - `SendMedia`/`Send` with attachments: read `MediaSource`, `cli.Upload`
      (`MediaImage`/`MediaVideo`/`MediaAudio`/`MediaDocument`/`MediaSticker`),
      build typed message protobuf, send. Emit `MediaProgress` upload.
+     One attachment per message; a second entry is `ErrUnsupported`.
 2. `download.go`:
-   - `Message.Download`: whatsmeow `Download`/`DownloadAny`; retry on
-     transient failure (see `MediaRetry` event); emit `MediaProgress` download.
+   - `Message.Download`: cache-first (reads `Config.MediaCacheDir`, keyed by
+     message ID), falling back to whatsmeow `DownloadMediaWithPath`; emit
+     `MediaProgress` download. No automatic retry yet — the caller re-issues
+     the call (`events.MediaRetry` stays a documented seam for a later
+     milestone).
    - `Message.DownloadToFile`; `DownloadToCache` saving under
-     `Config.MediaCacheDir` keyed by message ID, with a simple eviction
-     (keep last N MiB).
-3. Thumbnails: store `Media.Thumbnail` (downloaded via `DownloadThumbnail` or
-   the `JpegThumbnail`/`GifPlayback` fields already in the message), surfaced
-   to UIs.
+     `Config.MediaCacheDir` keyed by message ID, with eviction by
+     `Config.MediaCacheMaxBytes` (oldest files first).
+3. Thumbnails: store `Media.Thumbnail` (from the `JpegThumbnail`/`PngThumbnail`
+   fields already in the message — persisted in `media_json`, unlike M4), and
+   surface it to UIs. Dedicated `DownloadThumbnail` fetching can follow in
+   M9.
 
 **Acceptance criteria**
 
