@@ -316,10 +316,10 @@ type SendParams struct {
 }
 func ApplySendOptions(opts []SendOption) SendParams
 
-// Mentions are honoured per message. MentionEveryone needs the group roster
-// to expand, which this client does not hold until the group module lands
-// (implementation-plan M7); until then Send rejects it with ErrUnsupported
-// rather than sending a message that mentions nobody.
+// Mentions are honoured per message. MentionEveryone expands against the
+// group roster with one GetGroupInfo round trip inside Send; outside a group
+// there is no roster to expand, so Send fails with ErrInvalidJID rather than
+// sending a message that mentions nobody.
 // WithEphemeral is a media property, so it is ignored for plain text
 // (incoming ephemeral messages are already reported as Media.Duration).
 
@@ -533,12 +533,14 @@ type GroupChanged struct {
     Group types.JID
     Kind  GroupChangeKind
     Subject string            // for KindSubject
+    Topic   string            // for KindTopic
     Participants []types.JID  // for KindJoin/Leave/Promote/Demote
     Sender types.JID
     Timestamp time.Time
 }
+// GroupTopic is appended after the original seven so their values stay stable.
 type GroupChangeKind int
-const (GroupJoin GroupChangeKind = iota; GroupLeave; GroupPromote; GroupDemote; GroupSubject; GroupPhoto; GroupSettings)
+const (GroupJoin GroupChangeKind = iota; GroupLeave; GroupPromote; GroupDemote; GroupSubject; GroupPhoto; GroupSettings; GroupTopic)
 
 // ContactChanged: the contact row changed (or just became known). Only the
 // fields that actually changed are set; User alone is enough to refetch.
@@ -698,6 +700,8 @@ func (c *Client) CreateGroup(ctx context.Context, subject string, participants [
 func (c *Client) GetGroupInfo(ctx context.Context, group types.JID) (*types.GroupInfo, error)
 func (c *Client) AddParticipants(ctx context.Context, group types.JID, ids []types.JID) error
 func (c *Client) RemoveParticipants(ctx context.Context, group types.JID, ids []types.JID) error
+func (c *Client) PromoteParticipants(ctx context.Context, group types.JID, ids []types.JID) error
+func (c *Client) DemoteParticipants(ctx context.Context, group types.JID, ids []types.JID) error
 func (c *Client) SetGroupSubject(ctx context.Context, group types.JID, subject string) error
 func (c *Client) SetGroupTopic(ctx context.Context, group types.JID, topic string) error
 func (c *Client) SetGroupPhoto(ctx context.Context, group types.JID, png []byte) error
@@ -706,8 +710,14 @@ func (c *Client) GetGroupInviteLink(ctx context.Context, group types.JID) (strin
 func (c *Client) LeaveGroup(ctx context.Context, group types.JID) error
 ```
 
-`types.GroupInfo` mirrors whatsmeow's `types.GroupInfo` (subject, participants,
-picture id, etc.) but flattened and JSON-safe for UIs.
+`types.GroupInfo` mirrors whatsmeow's `types.GroupInfo` (subject, topic,
+participants, `ParticipantVersionID` for roster invalidation, etc.) but
+flattened and JSON-safe for UIs.
+
+Every group call checks the JID is a group before dialling out
+(`ErrInvalidJID`, or `ErrNotConnected` when stopped) and wraps transport
+errors with `%w`, so `errors.Is(err, whatsmeow.ErrIQForbidden)` keeps working
+for callers that care about the server's answer.
 
 ---
 
@@ -851,10 +861,10 @@ var (
 | `events.Receipt` | update stored messages' status, emit `Receipt` |
 | `events.ChatPresence` | emit `Typing` |
 | `events.Presence` | emit `PresenceChanged`, update `contacts.online/last_seen` |
-| `events.GroupInfo` | update chat + member records, emit `GroupChanged` |
-| `events.JoinedGroup` | emit `GroupChanged{Kind:GroupJoin}` |
+| `events.GroupInfo` | fan out one `GroupChanged` per change in the node: subject, topic, join, leave, promote, demote, then one `GroupSettings` for any locked/announce/ephemeral/approval flip; a deleted group reports `GroupLeave` (the roster went with it); the subject also backfills the chat's display name |
+| `events.JoinedGroup` | emit `GroupChanged{Kind:GroupJoin}`; this event carries no wire timestamp, so the payload's stays zero |
 | `events.PushName` | update `contacts.push_name`/`name`, backfill the chat name, emit `ContactChanged` |
-| `events.Picture`, `events.UserAbout` | update contact (about), emit `ContactChanged` |
+| `events.Picture`, `events.UserAbout` | `Picture` on a group JID emits `GroupChanged{Kind:GroupPhoto}`; otherwise both update the contact row, emit `ContactChanged` |
 | `events.HistorySync` | fold batch into store (unread counters set from the conversation, not per line), emit `HistorySyncProgress`, then `HistorySyncDone`; the batch itself is never published |
 | `events.OfflineSyncPreview/Completed` | bookkeeping for `HistorySyncProgress` |
 | `events.UndecryptableMessage` | emit `IncomingMessage{Type:MessageUnknown}` with `Body:"decryption failed"` |

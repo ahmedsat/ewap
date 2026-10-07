@@ -400,6 +400,22 @@ go test ./...
 - Fake-transport tests: `SetTyping` sends the right chat-state node;
   `GroupChanged` renders from a canned `events.GroupInfo`.
 
+**Done, with notes**
+
+- `groups.go` covers §10 (create, info, add/remove/promote/demote, subject,
+  topic, photo, invite link, join, leave); `presence.go` covers
+  `SetOnline`/`SubscribePresence`/`SetTyping`. The transport seam gained the
+  matching group/presence methods (whatsmeow's own signatures, so the real
+  adapter is promotion only) and the fake records every call.
+- Beyond the listed steps: `MentionEveryone` now expands through
+  `GetGroupInfo` (§4.5 promised it here), `types.ChatTypeFor` classifies a
+  chat from its JID alone, and `TouchChat` uses it so a group row born from
+  its first message is no longer typed as a DM.
+- Translation fans one `events.GroupInfo` node out into one `GroupChanged`
+  per change, adds `GroupTopic` (appended, so the existing kind values stay
+  stable), routes group `events.Picture` to `GroupPhoto`, and folds the new
+  subject into the store before subscribers see it.
+
 ---
 
 ## 11. M8 — Robustness & observability
