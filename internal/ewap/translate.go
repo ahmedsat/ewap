@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"time"
 
+	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+
+	"github.com/ahmedsat/ewap/types"
 )
 
 // This file is the only one in the whole repository allowed to name whatsmeow
@@ -65,8 +68,80 @@ func Translate(raw any) []Event {
 		}}
 	case *events.StreamReplaced:
 		return []Event{DisconnectedEvent{Reason: ErrStreamReplaced}}
+	case *events.Message:
+		return normalizeMessage(v)
+	case *events.UndecryptableMessage:
+		return translateUndecryptable(v)
+	case *events.Receipt:
+		return translateReceipt(v)
+	case *events.ChatPresence:
+		return []Event{Typing{
+			Chat:   v.Chat,
+			Sender: v.Sender,
+			Typing: v.State == waTypes.ChatPresenceComposing,
+		}}
+	case *events.Presence:
+		return []Event{PresenceChanged{
+			User:     v.From,
+			Online:   !v.Unavailable,
+			LastSeen: v.LastSeen,
+		}}
 	default:
 		return nil
+	}
+}
+
+// translateUndecryptable surfaces a message we could not read as a message
+// rather than swallowing it: the app has to show that *something* arrived.
+func translateUndecryptable(v *events.UndecryptableMessage) []Event {
+	m := types.Message{
+		ID:        types.MessageID(v.Info.ID),
+		Chat:      v.Info.Chat,
+		Sender:    v.Info.Sender,
+		Outgoing:  v.Info.IsFromMe,
+		Timestamp: v.Info.Timestamp,
+		Type:      types.MessageUnknown,
+		Body:      "decryption failed",
+	}
+	SetRawJSON(&m)
+	return []Event{IncomingMessage{Message: m}}
+}
+
+// translateReceipt maps a delivery/read receipt onto our status enum.
+// Anything we do not model ("retry", transport-level notices) returns no
+// event: there is no honest status to report for them.
+func translateReceipt(v *events.Receipt) []Event {
+	status, ok := receiptStatus(v.Type)
+	if !ok {
+		return nil
+	}
+	sender := v.MessageSender
+	if sender.IsEmpty() {
+		sender = v.Sender
+	}
+	return []Event{Receipt{
+		Chat:       v.Chat,
+		Sender:     sender,
+		MessageIDs: v.MessageIDs,
+		Status:     status,
+		Timestamp:  v.Timestamp,
+	}}
+}
+
+// receiptStatus is the whatsmeow-receipt → ewap-status table.
+func receiptStatus(t waTypes.ReceiptType) (types.MessageStatus, bool) {
+	switch t {
+	case waTypes.ReceiptTypeDelivered:
+		return types.StatusDelivered, true
+	case waTypes.ReceiptTypeSender:
+		// The server acked: the message left this device, nothing more.
+		return types.StatusSent, true
+	case waTypes.ReceiptTypeRead, waTypes.ReceiptTypeReadSelf:
+		return types.StatusRead, true
+	case waTypes.ReceiptTypePlayed, waTypes.ReceiptTypePlayedSelf:
+		return types.StatusPlayed, true
+	default:
+		return 0, false
 	}
 }
 
