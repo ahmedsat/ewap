@@ -113,9 +113,18 @@ type Media struct {
 	Duration time.Duration `json:"duration_ns,omitempty"`
 	Width    int           `json:"width,omitempty"`
 	Height   int           `json:"height,omitempty"`
+	// DirectPath and the hashes are the CDN credentials for the file. They
+	// are what lets Download work long after the event that carried the
+	// message is gone, so they are persisted with the rest of the record —
+	// apps should treat them as opaque.
+	DirectPath    string `json:"direct_path,omitempty"`
+	MediaKey      []byte `json:"media_key,omitempty"`
+	FileSHA256    []byte `json:"file_sha256,omitempty"`
+	FileEncSHA256 []byte `json:"file_enc_sha256,omitempty"`
 	// Thumbnail is a small JPEG/WebP preview; may be empty, and for messages
-	// that carry one is populated at ingest time.
-	Thumbnail []byte `json:"-"`
+	// that carry one is populated at ingest time (and survives a restart:
+	// it is part of the stored record).
+	Thumbnail []byte `json:"thumbnail,omitempty"`
 }
 
 // Location is a pinned map location.
@@ -172,6 +181,17 @@ func (m *Message) DownloadToFile(ctx context.Context, path string) (string, erro
 	return Resolvers.DownloadToFile(ctx, m, path)
 }
 
+// DownloadToCache writes the media under Config.MediaCacheDir (keyed by the
+// message id) and returns the path. A message that is already cached returns
+// immediately without touching the network, which is what makes it cheap to
+// render an image viewer twice.
+func (m *Message) DownloadToCache(ctx context.Context) (string, error) {
+	if m == nil || Resolvers.DownloadToCache == nil {
+		return "", errNoResolver
+	}
+	return Resolvers.DownloadToCache(ctx, m)
+}
+
 // EditHistory returns every previous version of this message (oldest first).
 // It never blocks on the network — the trail lives in the store. When the
 // message has never been edited it returns an empty slice.
@@ -190,6 +210,7 @@ func (m *Message) EditHistory(ctx context.Context) ([]MessageEdit, error) {
 type (
 	FetchMediaHook   func(ctx context.Context, m *Message) (io.ReadCloser, error)
 	FetchFileHook    func(ctx context.Context, m *Message, path string) (string, error)
+	FetchPathHook    func(ctx context.Context, m *Message) (string, error)
 	FetchHistoryHook func(ctx context.Context, m *Message) ([]MessageEdit, error)
 )
 
@@ -198,7 +219,8 @@ type (
 // library. Apps should treat it as read-only; the client replaces it at
 // construction time.
 var Resolvers = struct {
-	Download       FetchMediaHook
-	DownloadToFile FetchFileHook
-	EditHistory    FetchHistoryHook
+	Download        FetchMediaHook
+	DownloadToFile  FetchFileHook
+	DownloadToCache FetchPathHook
+	EditHistory     FetchHistoryHook
 }{}

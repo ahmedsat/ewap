@@ -156,6 +156,7 @@ func fillContent(m *types.Message, evt *events.Message) contentKind {
 			Caption:   im.GetCaption(),
 			Thumbnail: im.GetJPEGThumbnail(),
 		}
+		setCDN(m.Media, im.GetDirectPath(), im.GetMediaKey(), im.GetFileSHA256(), im.GetFileEncSHA256())
 		return contentChat
 
 	case msg.GetVideoMessage() != nil:
@@ -173,6 +174,7 @@ func fillContent(m *types.Message, evt *events.Message) contentKind {
 			Caption:   vm.GetCaption(),
 			Thumbnail: vm.GetJPEGThumbnail(),
 		}
+		setCDN(m.Media, vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileSHA256(), vm.GetFileEncSHA256())
 		return contentChat
 
 	case msg.GetAudioMessage() != nil:
@@ -184,6 +186,7 @@ func fillContent(m *types.Message, evt *events.Message) contentKind {
 			Size:     int64(am.GetFileLength()),
 			Duration: seconds(am.GetSeconds()),
 		}
+		setCDN(m.Media, am.GetDirectPath(), am.GetMediaKey(), am.GetFileSHA256(), am.GetFileEncSHA256())
 		m.Body = m.Media.MimeType // a voice note has no better description
 		return contentChat
 
@@ -202,6 +205,7 @@ func fillContent(m *types.Message, evt *events.Message) contentKind {
 		if m.Media.Filename == "" {
 			m.Media.Filename = dm.GetTitle()
 		}
+		setCDN(m.Media, dm.GetDirectPath(), dm.GetMediaKey(), dm.GetFileSHA256(), dm.GetFileEncSHA256())
 		return contentChat
 
 	case msg.GetStickerMessage() != nil:
@@ -215,6 +219,7 @@ func fillContent(m *types.Message, evt *events.Message) contentKind {
 			Height:    int(sm.GetHeight()),
 			Thumbnail: sm.GetPngThumbnail(),
 		}
+		setCDN(m.Media, sm.GetDirectPath(), sm.GetMediaKey(), sm.GetFileSHA256(), sm.GetFileEncSHA256())
 		m.Body = "" // stickers carry no text; the media is the message
 		return contentChat
 
@@ -324,6 +329,16 @@ func pollFrom(msg *waE2E.Message) *waE2E.PollCreationMessage {
 // system line.
 func isIgnorable(msg *waE2E.Message) bool {
 	return msg.GetSenderKeyDistributionMessage() != nil
+}
+
+// setCDN records the credentials a download needs. They live on the message
+// record so a restart can still fetch the file: the event that carried them
+// is long gone by the time someone taps the image again.
+func setCDN(m *types.Media, directPath string, key, fileSHA, encSHA []byte) {
+	m.DirectPath = directPath
+	m.MediaKey = key
+	m.FileSHA256 = fileSHA
+	m.FileEncSHA256 = encSHA
 }
 
 // seconds converts protobuf durations (which are plain uint32) into the type
