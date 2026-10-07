@@ -45,6 +45,35 @@ func WithEphemeral(on bool) SendOption {
 	return func(s *sendSpec) { s.ephemeral = on }
 }
 
+// SendParams is the resolved form of a SendOption list. The transport layer
+// needs these fields but must not know about the option closures, so this is
+// the only shape that crosses the package boundary.
+type SendParams struct {
+	ReplyTo           *MessageID
+	Mentions          []JID
+	MentionEveryone   bool
+	DisappearingTimer time.Duration
+	Ephemeral         bool
+}
+
+// ApplySendOptions resolves opts into their effect. sendSpec stays
+// unexported, so this is how any other package reads an option list.
+func ApplySendOptions(opts []SendOption) SendParams {
+	var s sendSpec
+	for _, o := range opts {
+		if o != nil {
+			o(&s)
+		}
+	}
+	return SendParams{
+		ReplyTo:           s.replyTo,
+		Mentions:          s.mentions,
+		MentionEveryone:   s.mentionEveryone,
+		DisappearingTimer: s.disappearingTimer,
+		Ephemeral:         s.ephemeral,
+	}
+}
+
 // MediaSource describes something to attach. Data wins if both Data and Reader
 // are set; the library reads the one that is non-nil.
 type MediaSource struct {

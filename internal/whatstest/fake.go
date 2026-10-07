@@ -8,11 +8,17 @@ package whatstest
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+
+	"google.golang.org/protobuf/proto"
 )
 
 // Fake is the transport double. The zero value is not usable; call New.
@@ -34,6 +40,24 @@ type Fake struct {
 	Logouts      int
 	Connected    bool
 	RemovedIDs   []uint32
+
+	// SendErr is returned by SendMessage when set.
+	SendErr error
+	// Sent records every SendMessage call, in order.
+	Sent []SentMessage
+	// ReadReceipts records the message ids passed to MarkRead.
+	ReadReceipts [][]types.MessageID
+	// DisappearingTimers records SetDisappearingTimer calls.
+	DisappearingTimers []time.Duration
+	nextSend           int
+}
+
+// SentMessage is one recorded SendMessage: where it went, what it carried,
+// and which id the "server" assigned.
+type SentMessage struct {
+	Chat types.JID
+	Msg  *waE2E.Message
+	ID   types.MessageID
 }
 
 // New builds an empty fake.
@@ -109,6 +133,85 @@ func (f *Fake) Logout(ctx context.Context) error {
 	return nil
 }
 
+// SendMessage records the call and hands back a deterministic id, so tests can
+// assert on the exact protobuf that was about to leave.
+func (f *Fake) SendMessage(_ context.Context, to types.JID, msg *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.SendErr != nil {
+		return whatsmeow.SendResponse{}, f.SendErr
+	}
+	f.nextSend++
+	id := types.MessageID(fmt.Sprintf("FAKE-%04d", f.nextSend))
+	f.Sent = append(f.Sent, SentMessage{Chat: to, Msg: msg, ID: id})
+	return whatsmeow.SendResponse{ID: id, Timestamp: time.Now().UTC()}, nil
+}
+
+// SetDisappearingTimer records the requested timer.
+func (f *Fake) SetDisappearingTimer(_ context.Context, _ types.JID, timer time.Duration, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.DisappearingTimers = append(f.DisappearingTimers, timer)
+	return nil
+}
+
+// BuildRevoke fabricates a revocation. The real transport defers to
+// whatsmeow's builder; here only the shape a test asserts on matters.
+func (f *Fake) BuildRevoke(chat, sender types.JID, id types.MessageID) *waE2E.Message {
+	return &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+		Key:  messageKey(chat, sender, id),
+	}}
+}
+
+// BuildReaction fabricates a reaction targeting id.
+func (f *Fake) BuildReaction(chat, sender types.JID, id types.MessageID, reaction string) *waE2E.Message {
+	return &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+		Key:  messageKey(chat, sender, id),
+		Text: proto.String(reaction),
+	}}
+}
+
+// BuildEdit wraps newContent as an edit of id.
+func (f *Fake) BuildEdit(chat types.JID, id types.MessageID, newContent *waE2E.Message) *waE2E.Message {
+	return &waE2E.Message{EditedMessage: &waE2E.FutureProofMessage{
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           messageKey(chat, types.JID{}, id),
+			EditedMessage: newContent,
+		}},
+	}}
+}
+
+// MarkRead records the ids it was given.
+func (f *Fake) MarkRead(_ context.Context, ids []types.MessageID, _ time.Time, _, _ types.JID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ReadReceipts = append(f.ReadReceipts, append([]types.MessageID(nil), ids...))
+	return nil
+}
+
+// SentMessages returns a copy of the send log (safe to read while the client
+// is running).
+func (f *Fake) SentMessages() []SentMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]SentMessage(nil), f.Sent...)
+}
+
+// messageKey mirrors the key the real builders produce for our own messages.
+func messageKey(chat, sender types.JID, id types.MessageID) *waCommon.MessageKey {
+	key := &waCommon.MessageKey{
+		FromMe:    proto.Bool(true),
+		ID:        proto.String(string(id)),
+		RemoteJID: proto.String(chat.String()),
+	}
+	if !sender.IsEmpty() && sender.User != chat.User {
+		key.Participant = proto.String(sender.ToNonAD().String())
+	}
+	return key
+}
+
 // Calls reports how many times ConnectContext ran (the reconnect tests
 // assert on it).
 func (f *Fake) Calls() int {
@@ -155,4 +258,124 @@ func (f *Fake) EmitStreamReplaced() { f.Emit(&events.StreamReplaced{}) }
 // EmitTemporaryBan pretends the account was temporarily banned.
 func (f *Fake) EmitTemporaryBan(dur time.Duration) {
 	f.Emit(&events.TemporaryBan{Code: events.TempBanReason(2), Expire: dur})
+}
+
+// EmitTextMessage pretends a text message arrived in chat.
+func (f *Fake) EmitTextMessage(chat, sender, id, text string) {
+	f.Emit(&events.Message{
+		Info:    messageInfo(chat, sender, id),
+		Message: &waE2E.Message{Conversation: proto.String(text)},
+	})
+}
+
+// EmitEditedTextMessage pretends the sender edited an existing message.
+func (f *Fake) EmitEditedTextMessage(chat, sender, id, text string) {
+	f.Emit(&events.Message{
+		Info:    messageInfo(chat, sender, id),
+		Message: &waE2E.Message{Conversation: proto.String(text)},
+		IsEdit:  true,
+	})
+}
+
+// EmitReaction pretends sender reacted to targetID with emoji ("" removes).
+func (f *Fake) EmitReaction(chat, sender, targetID, emoji string) {
+	f.Emit(&events.Message{
+		Info: messageInfo(chat, sender, "REACT-"+targetID),
+		Message: &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+			Key:  messageKey(parseJID(chat), parseJID(sender), types.MessageID(targetID)),
+			Text: proto.String(emoji),
+		}},
+	})
+}
+
+// EmitRevoke pretends sender revoked (deleted for everyone) targetID.
+func (f *Fake) EmitRevoke(chat, sender, targetID string) {
+	f.Emit(&events.Message{
+		Info: messageInfo(chat, sender, "REVOKE-"+targetID),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+			Key:  messageKey(parseJID(chat), parseJID(sender), types.MessageID(targetID)),
+		}},
+	})
+}
+
+// EmitReadReceipt pretends the chat peer read the given messages.
+func (f *Fake) EmitReadReceipt(chat, sender string, ids ...string) {
+	f.EmitReceipt(chat, sender, types.ReceiptTypeRead, ids...)
+}
+
+// EmitDeliveryReceipt pretends the messages reached the peer's device.
+func (f *Fake) EmitDeliveryReceipt(chat, sender string, ids ...string) {
+	f.EmitReceipt(chat, sender, types.ReceiptTypeDelivered, ids...)
+}
+
+// EmitReceipt emits a receipt of an arbitrary type.
+func (f *Fake) EmitReceipt(chat, sender string, kind types.ReceiptType, ids ...string) {
+	msgIDs := make([]types.MessageID, 0, len(ids))
+	for _, id := range ids {
+		msgIDs = append(msgIDs, types.MessageID(id))
+	}
+	f.Emit(&events.Receipt{
+		MessageSource: types.MessageSource{
+			Chat:   parseJID(chat),
+			Sender: parseJID(sender),
+		},
+		MessageIDs:    msgIDs,
+		Timestamp:     time.Now().UTC(),
+		Type:          kind,
+		MessageSender: parseJID(sender),
+	})
+}
+
+// EmitTyping pretends the peer started (or stopped) typing.
+func (f *Fake) EmitTyping(chat, sender string, typing bool) {
+	state := types.ChatPresencePaused
+	if typing {
+		state = types.ChatPresenceComposing
+	}
+	f.Emit(&events.ChatPresence{
+		MessageSource: types.MessageSource{Chat: parseJID(chat), Sender: parseJID(sender)},
+		State:         state,
+	})
+}
+
+// EmitPresence pretends the user came online (or went away).
+func (f *Fake) EmitPresence(user string, online bool, lastSeen time.Time) {
+	f.Emit(&events.Presence{
+		From:        parseJID(user),
+		Unavailable: !online,
+		LastSeen:    lastSeen,
+	})
+}
+
+// EmitUndecryptable pretends a message arrived that could not be decrypted.
+func (f *Fake) EmitUndecryptable(chat, sender, id string) {
+	f.Emit(&events.UndecryptableMessage{Info: messageInfo(chat, sender, id)})
+}
+
+// EmitUnsupported delivers a payload ewap does not describe yet, so tests can
+// prove unknown content is surfaced rather than swallowed.
+func (f *Fake) EmitUnsupported(chat, sender, id string) {
+	f.Emit(&events.Message{
+		Info:    messageInfo(chat, sender, id),
+		Message: &waE2E.Message{KeepInChatMessage: &waE2E.KeepInChatMessage{}},
+	})
+}
+
+// messageInfo builds the envelope every synthetic message shares.
+func messageInfo(chat, sender, id string) types.MessageInfo {
+	return types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: parseJID(chat), Sender: parseJID(sender)},
+		ID:            types.MessageID(id),
+		Timestamp:     time.Now().UTC(),
+	}
+}
+
+// parseJID parses a full JID; a bare phone number is accepted for the
+// convenience of tests that do not care about the server part.
+func parseJID(s string) types.JID {
+	if jid, err := types.ParseJID(s); err == nil {
+		return jid
+	}
+	return types.NewJID(s, types.DefaultUserServer)
 }

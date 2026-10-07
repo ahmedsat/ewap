@@ -35,7 +35,11 @@ var (
 	// ErrClientStopped means Stop was called; no callbacks or subscriptions
 	// will run.
 	ErrClientStopped = errors.New("ewap: client is stopped")
-	// ErrNoStore is returned by ent points that need Config.Store when it is
+	// ErrUnsupported means the request is valid but this client cannot
+	// honour it yet (typically because it needs data it does not hold, such
+	// as a group roster). Apps should surface it instead of retrying.
+	ErrUnsupported = errors.New("ewap: not supported by this client")
+	// ErrNoStore is returned by entry points that need Config.Store when it is
 	// nil (a nil store would otherwise panic on the first write).
 	ErrNoStore = errors.New("ewap: a store is required")
 )

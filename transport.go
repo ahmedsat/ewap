@@ -3,11 +3,14 @@ package ewap
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"go.mau.fi/whatsmeow"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 
 	"github.com/ahmedsat/ewap/internal/whatslog"
+	"github.com/ahmedsat/ewap/types"
 )
 
 // transport is the slice of the whatsmeow client the lifecycle actually uses.
@@ -25,6 +28,21 @@ type transport interface {
 	// arguments so callers never see them.
 	PairWithCode(ctx context.Context, phone string) (string, error)
 	Logout(ctx context.Context) error
+
+	// SendMessage delivers a prepared protobuf and returns the server ack.
+	SendMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	// SetDisappearingTimer changes the chat's timer (SendOption
+	// WithDisappearingTimer), which is a chat setting rather than a property
+	// of one message.
+	SetDisappearingTimer(ctx context.Context, chat types.JID, timer time.Duration, settingTS time.Time) error
+	// Build* wrap whatsmeow's builders: they need the client's own identity
+	// to fill the message key, so they live on the transport.
+	BuildRevoke(chat, sender types.JID, id types.MessageID) *waE2E.Message
+	BuildReaction(chat, sender types.JID, id types.MessageID, reaction string) *waE2E.Message
+	BuildEdit(chat types.JID, id types.MessageID, newContent *waE2E.Message) *waE2E.Message
+	// MarkRead acknowledges messages. whatsmeow's version takes an optional
+	// receipt-type override we never need, so the adapter narrows it.
+	MarkRead(ctx context.Context, ids []types.MessageID, timestamp time.Time, chat, sender types.JID) error
 }
 
 // waTransport adapts *whatsmeow.Client to transport.
@@ -41,6 +59,11 @@ func (t waTransport) AddEventHandler(fn func(any)) uint32 {
 // found, which nobody here needs (a double Stop is already idempotent).
 func (t waTransport) RemoveEventHandler(id uint32) {
 	_ = t.Client.RemoveEventHandler(id)
+}
+
+// MarkRead narrows the upstream variadic signature (see the interface).
+func (t waTransport) MarkRead(ctx context.Context, ids []types.MessageID, ts time.Time, chat, sender types.JID) error {
+	return t.Client.MarkRead(ctx, ids, ts, chat, sender)
 }
 
 // PairWithCode maps to whatsmeow's PairPhone. showPushNotification is true
