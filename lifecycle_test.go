@@ -34,6 +34,10 @@ func newFakeClient(t *testing.T) (*Client, *whatstest.Fake) {
 			MaxBackoff: 10 * time.Millisecond,
 		},
 		Logger: slog.New(slog.DiscardHandler),
+		// An isolated cache keeps tests from ever writing into the repo
+		// directory (the default cache sits next to the database, and the
+		// database here is ":memory:").
+		MediaCacheDir: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
