@@ -59,8 +59,14 @@ type Subscription struct {
 }
 
 // Close unregisters the subscription and closes C. It is idempotent and safe
-// to call concurrently with the bus emitting.
-func (s *Subscription) Close() {
+// to call concurrently with the bus emitting — including after the bus itself
+// already closed this subscription on Stop.
+func (s *Subscription) Close() { s.closeOnce() }
+
+// closeOnce is Close's body, named so the subscribe-while-stopped path can
+// consume the same sync.Once (and therefore leave Close as a no-op) instead
+// of closing the channels a second time.
+func (s *Subscription) closeOnce() {
 	s.once.Do(func() {
 		// abort first: a deliver() that is blocked in BlockOnFull mode must
 		// wake up before we can take the write lock and close the channel.
@@ -160,18 +166,15 @@ func (b *eventBus) subscribe(cfg subConfig) *Subscription {
 	s.C = s.ch
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		// Mirror Close's ordering without going through it (once + map
-		// delete would race with an empty map, this is simpler).
-		close(s.abort)
-		close(s.ch)
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
+	if !b.closed {
+		b.subs[s] = struct{}{}
+		b.mu.Unlock()
 		return s
 	}
-	b.subs[s] = struct{}{}
+	b.mu.Unlock()
+	// Shutting down: hand back a subscription that is already closed and
+	// whose Once is spent, so the caller's deferred Close stays harmless.
+	s.closeOnce()
 	return s
 }
 
