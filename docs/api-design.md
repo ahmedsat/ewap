@@ -382,6 +382,10 @@ func (c *Client) WaitForState(ctx context.Context, states ...types.ClientState) 
   calls are serialized with an internal mutex.
 - After `Stop`, no callback runs, no subscription emits, and the reconnect
   loop is gone. `Restart` re-arms them.
+- `Stop` also closes every subscription channel, so a `for ev := range sub.C`
+  loop ends on its own. Handlers registered with `On*` survive a stop and are
+  re-armed by the next `Start`; subscriptions do not — call `Subscribe` again
+  after `Restart`.
 - All work derives from a background context created by the client; `Stop`
   cancels it.
 

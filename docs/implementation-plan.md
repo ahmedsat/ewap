@@ -209,6 +209,8 @@ translator that maps every whatsmeow event to one ewap event.
    one that names whatsmeow event types.
 4. `persist.go`: as events are translated, upsert into the store (messages,
    receipts→status, contacts, chats) so history stays consistent.
+   **Lands with M4 step 1** — until messages exist there is nothing to
+   upsert, and the ingest path is where the transaction lives.
 
 **Acceptance criteria**
 
