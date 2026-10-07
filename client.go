@@ -1,115 +1,114 @@
-package main
+package ewap
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
-	"path"
-	"time"
+	"sync"
 
-	"github.com/mdp/qrterminal/v3"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
+	"github.com/ahmedsat/ewap/store"
+	"github.com/ahmedsat/ewap/types"
 )
 
+// errNotImplemented is what the M0/M1 shell returns for lifecycle calls that
+// land with M2. It is unexported on purpose: it is a build-order artifact, not
+// a public condition.
+var errNotImplemented = errors.New("ewap: not implemented in this milestone")
+
+// Client is the main ewap object: one login/device handle per instance.
+//
+// Construct it with New (you opened the store) or NewSQLiteClient (the
+// library opens it), then Start, react to events, then Stop. The transport
+// wiring arrives with M1-M2; until then Start reports ErrNotImplemented.
 type Client struct {
-	*whatsmeow.Client
-	eventHandlerID uint32
-	log            waLog.Logger
-	dumpEventsPath string
-	dumpAllEvents  bool
-	connected      bool
+	cfg Config
+
+	// mu guards state and the paused flags below.
+	mu    sync.Mutex
+	state types.ClientState
 }
 
-type ClientOptions struct {
-	client         *whatsmeow.Client
-	logFilePath    string
-	enableStdout   bool
-	dumpEventsPath string
-	dumpAllEvents  bool
+// New creates a Client from cfg. It returns ErrNoStore if cfg.Store is nil;
+// every other zero field is defaulted (see Config.defaults). The client does
+// not touch the network until Start.
+func New(cfg Config) (*Client, error) {
+	if cfg.Store == nil {
+		return nil, ErrNoStore
+	}
+	cfg.defaults()
+	return &Client{cfg: cfg, state: types.StateNew}, nil
 }
 
-func NewClient(opt ClientOptions) (c *Client, err error) {
-
-	logFile, err := os.Create("logs/app.log")
+// NewSQLiteClient is the one-liner: open/create the store at dbPath and build
+// a Client on top of it. dbPath may be ":memory:" for tests.
+func NewSQLiteClient(ctx context.Context, dbPath string, opts ...ClientOption) (*Client, error) {
+	var cfg Config
+	applyOptions(&cfg, opts)
+	if cfg.Logger == nil {
+		cfg.Logger = defaultLogger()
+	}
+	st, err := store.OpenSQLite(ctx, dbPath, cfg.Logger)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("ewap: open store: %w", err)
 	}
-
-	log := NewLogger(
-		WithMinLevel(DebugLevel),
-		WithWriter(logFile, false),
-		Ternary(opt.enableStdout, WithWriter(os.Stdout, true), nil),
-	)
-
-	c = &Client{
-		Client:        opt.client,
-		log:           log,
-		dumpAllEvents: opt.dumpAllEvents,
-	}
-
-	if opt.dumpEventsPath == "" {
-		programName := os.Args[0]
-		c.dumpEventsPath = path.Dir(programName)
-	} else {
-		c.dumpEventsPath = opt.dumpEventsPath
-	}
-
-	err = os.MkdirAll(c.dumpEventsPath, 0o755)
-	if err != nil {
-		return
-	}
-
-	c.register()
-	return
+	cfg.Store = st
+	return New(cfg)
 }
 
-func (c *Client) register() {
-	c.eventHandlerID = c.AddEventHandler(c.EventHandler)
+// Config exposes the effective (post-default) configuration.
+func (c *Client) Config() Config {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg
 }
 
-func (c *Client) EventHandler(evt any) {
-	log := c.log.Sub("EventHandler")
-	switch v := evt.(type) {
-	case *events.QR:
-		go func() {
-			for i, code := range v.Codes {
-				if c.connected {
-					break
-				}
-				fmt.Println(i, code)
-				timeout := 20 * time.Second
-				if i == 0 {
-					timeout = 60 * time.Second
-				}
-				qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
-				time.Sleep(timeout)
-			}
-		}()
-	case *events.PairSuccess:
-		log.Infof("Pair success: %s", v.ID)
-	case *events.Connected:
-		c.connected = true
-	case *events.LoggedOut:
-		c.Connect()
-	default:
-		log.Warnf("Unknown event: %T: %s", evt, c.dump(v))
-	}
+// State reports the current client state (always safe to call).
+func (c *Client) State() types.ClientState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
 }
 
-func (c *Client) dump(evt any) string {
-	path := path.Join(c.dumpEventsPath, fmt.Sprintf("%T-%d.json", evt, time.Now().Unix()))
-	f, err := os.Create(path)
-	if err != nil {
-		return "dump: failed to create file: " + err.Error()
+// setState applies a transition. Returns false when the target equals the
+// current state, so callers can skip emitting a redundant StateChanged event.
+func (c *Client) setState(s types.ClientState) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == s {
+		return false
 	}
-	defer f.Close()
+	c.state = s
+	return true
+}
 
-	err = json.NewEncoder(f).Encode(evt)
-	if err != nil {
-		return "dump: failed to encode: " + err.Error()
-	}
+// defaultLogger returns a plain text slog logger on stdout, used when the app
+// does not set one; apps override via WithLogger.
+func defaultLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
 
-	return "dumped to " + path
+// Start connects and, if no session exists, emits StateWaitingForPair instead
+// of failing. This call blocks until the client is connected, or returns the
+// first fatal error. Cancel ctx to abort mid-connect.
+//
+// NOTE: implemented in M2 (lifecycle + pairing); the M1 shell reports
+// ErrNotImplemented rather than pretending to have connected.
+func (c *Client) Start(ctx context.Context) error {
+	return errNotImplemented
+}
+
+// Stop gracefully disconnects and cancels the background event pump.
+// It is safe to call multiple times and from any goroutine.
+func (c *Client) Stop() {}
+
+// Logout unlinks this device from the phone and deletes the session.
+func (c *Client) Logout(ctx context.Context) error {
+	return errNotImplemented
+}
+
+// Restart is useful after reprovisioning; equivalent to Stop+Start.
+func (c *Client) Restart(ctx context.Context) error {
+	return errNotImplemented
 }
