@@ -24,8 +24,9 @@ var errNotImplemented = errors.New("ewap: not implemented in this milestone")
 // wiring arrives with M1-M2; until then Start reports ErrNotImplemented.
 type Client struct {
 	cfg Config
+	// bus is the single fan-out point for every Event; see eventbus.go.
+	bus *eventBus
 
-	// mu guards state and the paused flags below.
 	mu    sync.Mutex
 	state types.ClientState
 }
@@ -38,7 +39,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, ErrNoStore
 	}
 	cfg.defaults()
-	return &Client{cfg: cfg, state: types.StateNew}, nil
+	return &Client{cfg: cfg, bus: newEventBus(cfg.Logger), state: types.StateNew}, nil
 }
 
 // NewSQLiteClient is the one-liner: open/create the store at dbPath and build
