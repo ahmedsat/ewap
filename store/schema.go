@@ -15,6 +15,8 @@ const schemaVersion = "1"
 //     flat and one SELECT can rebuild a types.Message.
 //   - message_edits is append-only, one row per replaced body, pruned to the
 //     latest editRetention rows per message.
+//   - kv is the app's cursor/config store (history sync offsets, feature
+//     flags): opaque blob in, blob out, no schema churn.
 const schema = `
 CREATE TABLE IF NOT EXISTS messages (
     id           TEXT    NOT NULL,
@@ -61,6 +63,11 @@ CREATE TABLE IF NOT EXISTS chats (
     last_message_json TEXT,
     last_ts        INTEGER NOT NULL DEFAULT 0,
     avatar_url     TEXT    NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key   TEXT PRIMARY KEY,
+    value BLOB NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS contacts (

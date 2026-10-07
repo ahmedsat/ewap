@@ -663,6 +663,42 @@ func (s *SQLStore) SetContactBlocked(ctx context.Context, jid types.JID, blocked
 	return nil
 }
 
+// GetKV reads one opaque key. (nil, nil) when the key is unknown so callers
+// can tell "absent" from "empty value".
+func (s *SQLStore) GetKV(ctx context.Context, key string) ([]byte, error) {
+	if err := s.guard(); err != nil {
+		return nil, err
+	}
+	var v []byte
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get kv %q: %w", key, err)
+	}
+	return v, nil
+}
+
+// SetKV upserts one opaque key (replacing any previous value).
+func (s *SQLStore) SetKV(ctx context.Context, key string, value []byte) error {
+	if err := s.guard(); err != nil {
+		return err
+	}
+	if value == nil {
+		// NOT NULL column: normalize nil to an empty blob rather than
+		// letting the driver fail on an unexpected NULL.
+		value = []byte{}
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO kv (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	if err != nil {
+		return fmt.Errorf("store: set kv %q: %w", key, err)
+	}
+	return nil
+}
+
 // HasMessages reports whether the store knows any message yet. M6 uses it to
 // decide whether to request a history sync on first connect.
 func (s *SQLStore) HasMessages(ctx context.Context) (bool, error) {

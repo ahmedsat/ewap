@@ -401,6 +401,32 @@ func TestClosedStoreGuards(t *testing.T) {
 	}
 }
 
+func TestKV(t *testing.T) {
+	ctx := context.Background()
+	s := openMem(t)
+
+	got, err := s.GetKV(ctx, "history-cursor")
+	if err != nil || got != nil {
+		t.Errorf("missing key = (%v, %v), want (nil, nil)", got, err)
+	}
+	if err := s.SetKV(ctx, "history-cursor", []byte("abc")); err != nil {
+		t.Fatalf("SetKV: %v", err)
+	}
+	if got, _ = s.GetKV(ctx, "history-cursor"); string(got) != "abc" {
+		t.Errorf("value = %q", got)
+	}
+	// Overwrite, then nil (which must store an empty blob, not fail).
+	if err := s.SetKV(ctx, "history-cursor", []byte("def")); err != nil {
+		t.Fatalf("SetKV overwrite: %v", err)
+	}
+	if err := s.SetKV(ctx, "history-cursor", nil); err != nil {
+		t.Fatalf("SetKV nil: %v", err)
+	}
+	if got, _ = s.GetKV(ctx, "history-cursor"); len(got) != 0 {
+		t.Errorf("nil value stored as %q, want empty", got)
+	}
+}
+
 // ids renders message IDs for readable failure output.
 func ids(ms []types.Message) []string {
 	out := make([]string, len(ms))
