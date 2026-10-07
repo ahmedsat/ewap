@@ -1,0 +1,16 @@
+# golangci-lint v2 config. The linter set is deliberately small and mirrors
+# the standard set plus the extra checks AGENTS.md names.
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - ineffassign
+    - unused
+    - gocritic
+
+run:
+  timeout: 5m
