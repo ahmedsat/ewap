@@ -212,3 +212,81 @@ func eventEqual(a, b Event) bool {
 		return false
 	}
 }
+
+// TestTranslateGroupChanges covers the fan-out: one group metadata node can
+// carry a new subject, a new topic, a join and a settings flip at once, and
+// an app wants each as its own event. The group photo branch matters too —
+// the same upstream Picture event means different things for a group and a
+// person.
+func TestTranslateGroupChanges(t *testing.T) {
+	group := types.NewJID("120363012345678901", types.GroupServer)
+	sender := types.NewJID("15550001234", types.DefaultUserServer)
+	at := time.Now().UTC().Truncate(time.Second)
+
+	got := Translate(&events.GroupInfo{
+		JID:       group,
+		Sender:    &sender,
+		Timestamp: at,
+		Name:      &types.GroupName{Name: "Crew"},
+		Topic:     &types.GroupTopic{Topic: "plans"},
+		Join:      []types.JID{sender},
+		Announce:  &types.GroupAnnounce{IsAnnounce: true},
+	})
+	wantKinds := []GroupChangeKind{GroupSubject, GroupTopic, GroupJoin, GroupSettings}
+	if len(got) != len(wantKinds) {
+		t.Fatalf("len = %d, want %d (%v)", len(got), len(wantKinds), got)
+	}
+	for i, ev := range got {
+		e, ok := ev.(GroupChanged)
+		if !ok {
+			t.Fatalf("event %d = %T, want GroupChanged", i, ev)
+		}
+		if e.Kind != wantKinds[i] {
+			t.Errorf("event %d kind = %v, want %v", i, e.Kind, wantKinds[i])
+		}
+		if e.Group != group || e.Sender != sender || !e.Timestamp.Equal(at) {
+			t.Errorf("event %d = %+v, want the group, the sender and the wire's timestamp", i, e)
+		}
+	}
+	if subj := got[0].(GroupChanged); subj.Subject != "Crew" {
+		t.Errorf("subject = %q, want Crew", subj.Subject)
+	}
+	if topic := got[1].(GroupChanged); topic.Topic != "plans" {
+		t.Errorf("topic = %q, want plans", topic.Topic)
+	}
+	if join := got[2].(GroupChanged); len(join.Participants) != 1 || join.Participants[0] != sender {
+		t.Errorf("join = %+v, want the joining member", join)
+	}
+
+	// A deleted group has no vocabulary of its own: "we left" is the
+	// closest honest rendering, and it tells an app to refetch the list.
+	deleted := Translate(&events.GroupInfo{JID: group, Delete: &types.GroupDelete{Deleted: true}})
+	if len(deleted) != 1 {
+		t.Fatalf("deleted group produced %d events, want 1", len(deleted))
+	}
+	if e := deleted[0].(GroupChanged); e.Kind != GroupLeave || e.Group != group {
+		t.Errorf("event = %+v, want the group reported as gone", e)
+	}
+
+	// Our own join carries no wire timestamp rather than a made-up one.
+	joined := Translate(&events.JoinedGroup{
+		Reason:    "invite",
+		GroupInfo: types.GroupInfo{JID: group},
+		Sender:    &sender,
+	})
+	if len(joined) != 1 {
+		t.Fatalf("joined produced %d events, want 1", len(joined))
+	}
+	if e := joined[0].(GroupChanged); e.Kind != GroupJoin || e.Group != group || e.Sender != sender || !e.Timestamp.IsZero() {
+		t.Errorf("event = %+v, want our join with the inviter and no invented timestamp", e)
+	}
+
+	photo := Translate(&events.Picture{JID: group, PictureID: "picture-1"})
+	if e, ok := photo[0].(GroupChanged); !ok || e.Kind != GroupPhoto {
+		t.Errorf("group picture = %#v, want GroupPhoto", photo[0])
+	}
+	person := Translate(&events.Picture{JID: sender, PictureID: "picture-2"})
+	if e, ok := person[0].(ContactChanged); !ok || e.AvatarID != "picture-2" {
+		t.Errorf("contact picture = %#v, want ContactChanged with the new id", person[0])
+	}
+}
