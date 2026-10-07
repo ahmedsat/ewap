@@ -70,6 +70,40 @@ func TestIngestEditAppendsToTheTrail(t *testing.T) {
 	}
 }
 
+func TestTwoIncomingEditsProduceTheFullTrail(t *testing.T) {
+	c, fake := connectedFakeClient(t)
+	sub := c.Subscribe()
+	defer sub.Close()
+	ctx := context.Background()
+
+	ingest(t, c, fake, sendChat, sendPeer, "MSG1", "original")
+	for _, body := range []string{"after-edit-1", "after-edit-2"} {
+		fake.EmitEditedTextMessage(sendChat.String(), sendPeer.String(), "MSG1", body)
+		if upd, _ := waitEvent[MessageUpdated](t, sub, time.Second); upd.Message.Body != body {
+			t.Fatalf("published body = %q, want %q", upd.Message.Body, body)
+		}
+	}
+
+	row := storedRow(t, c, sendChat, "MSG1")
+	if row.Body != "after-edit-2" || row.EditCount != 2 || !row.Edited {
+		t.Errorf("row = %q/%d/%v, want the newest body with two edits", row.Body, row.EditCount, row.Edited)
+	}
+
+	history, err := c.cfg.Store.EditHistory(ctx, sendChat, "MSG1")
+	if err != nil {
+		t.Fatalf("EditHistory: %v", err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("history has %d rows, want 2", len(history))
+	}
+	if history[0].Seq != 1 || history[0].Body != "original" {
+		t.Errorf("history[0] = %+v, want seq 1 with the original body", history[0])
+	}
+	if history[1].Seq != 2 || history[1].Body != "after-edit-1" {
+		t.Errorf("history[1] = %+v, want seq 2 with the first edit", history[1])
+	}
+}
+
 func TestIngestReactionMergesIntoTheStoredRow(t *testing.T) {
 	c, fake := connectedFakeClient(t)
 	sub := c.Subscribe()
