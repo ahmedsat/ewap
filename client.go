@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	waStore "go.mau.fi/whatsmeow/store"
 
@@ -26,6 +27,10 @@ type Client struct {
 	// newTransport builds the network transport. Tests replace it with a
 	// fake so Start/Stop/PairWithCode are exercised without a socket.
 	newTransport func(dev *waStore.Device, log *slog.Logger) transport
+
+	// historyFold is set while a history-sync batch is being imported, so
+	// the ingest pipeline can tell a restore from live traffic.
+	historyFold atomic.Bool
 
 	mu          sync.Mutex
 	state       types.ClientState

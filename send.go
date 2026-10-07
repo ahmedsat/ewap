@@ -190,7 +190,7 @@ func (c *Client) recordOutgoing(ctx context.Context, chat types.JID, m types.Out
 		msg.Body = m.Location.Name
 	}
 	iewap.SetRawJSON(&msg)
-	if err := saveMessage(ctx, st, msg); err != nil {
+	if err := c.saveMessage(ctx, st, msg); err != nil {
 		c.cfg.Logger.Warn("store: record outgoing", "chat", chat, "err", err)
 	}
 }

@@ -3,6 +3,8 @@ package ewap
 import (
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+
 	"github.com/ahmedsat/ewap/types"
 )
 
@@ -251,7 +253,17 @@ type HistorySyncProgress struct {
 	Synced int `json:"synced"`
 }
 
-// HistorySyncDone announces the restore is complete.
+// HistorySyncBatch carries one downloaded history-sync blob to the store.
+// It never reaches subscribers: a batch is work to do, not a notification —
+// apps see HistorySyncProgress and HistorySyncDone instead (the raw blob is
+// a whatsmeow protobuf, which apps are never handed).
+type HistorySyncBatch struct {
+	eventBase
+	Data *waHistorySync.HistorySync
+}
+
+// HistorySyncDone announces the restore is complete. Count is the number of
+// messages the batch contributed.
 type HistorySyncDone struct {
 	eventBase
 	Count int `json:"count"`

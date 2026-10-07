@@ -97,6 +97,11 @@ func Translate(raw any) []Event {
 		return []Event{ContactChanged{User: v.JID, AvatarID: v.PictureID}}
 	case *events.Blocklist:
 		return translateBlocklist(v)
+	case *events.HistorySync:
+		if v.Data == nil {
+			return nil
+		}
+		return []Event{HistorySyncBatch{Data: v.Data}}
 	default:
 		return nil
 	}

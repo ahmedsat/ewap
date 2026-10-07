@@ -23,13 +23,29 @@ func (c *Client) handleRaw(evt any) {
 // every app.
 func (c *Client) handleEvents(evs []Event) {
 	for _, ev := range evs {
-		ev = c.react(ev)
-		ev, ok := c.persist(ev)
-		if !ok {
+		// A history batch is work, not a notification: it is folded into
+		// the store and reported as progress events, and the protobuf it
+		// carries never reaches subscribers.
+		if batch, ok := ev.(iewap.HistorySyncBatch); ok {
+			c.foldHistorySync(batch)
 			continue
 		}
+		c.ingestOne(ev, true)
+	}
+}
+
+// ingestOne runs one translated event through the lifecycle reaction and the
+// store, and publishes it when asked. Publishing comes last so a subscriber
+// always observes the state and the rows the event produced (see the
+// handleEvents comment); history imports ask not to publish, because a
+// restore is reported as progress, not as thousands of message events.
+func (c *Client) ingestOne(ev Event, publish bool) bool {
+	ev = c.react(ev)
+	ev, ok := c.persist(ev)
+	if ok && publish {
 		c.emit(ev)
 	}
+	return ok
 }
 
 // react lets the lifecycle respond to one event and may rewrite it (the

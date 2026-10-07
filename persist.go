@@ -25,7 +25,7 @@ func (c *Client) persist(ev Event) (Event, bool) {
 
 	switch e := ev.(type) {
 	case IncomingMessage:
-		if err := saveMessage(ctx, st, e.Message); err != nil {
+		if err := c.saveMessage(ctx, st, e.Message); err != nil {
 			c.cfg.Logger.Warn("store: ingest message", "chat", e.Message.Chat, "err", err)
 		}
 		return ev, true
@@ -76,13 +76,16 @@ func (c *Client) persistContext() context.Context {
 }
 
 // saveMessage stores a freshly arrived message and bumps its chat's activity.
-// The unread counter only moves for lines the user could actually read.
-func saveMessage(ctx context.Context, st *store.SQLStore, m types.Message) error {
+// The unread counter only moves for lines the user could actually read —
+// and never for a line that arrived as part of a history restore.
+func (c *Client) saveMessage(ctx context.Context, st *store.SQLStore, m types.Message) error {
 	if err := st.UpsertMessage(ctx, &m); err != nil {
 		return err
 	}
 	unread := 0
-	if !m.Outgoing && !m.System {
+	// A restore imports the phone's own unread count afterwards; bumping
+	// the counter per historical line would drown it.
+	if !m.Outgoing && !m.System && !c.historyFold.Load() {
 		unread = 1
 	}
 	return st.TouchChat(ctx, m.Chat, &m, unread)
