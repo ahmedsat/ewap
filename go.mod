@@ -6,7 +6,6 @@ replace go.mau.fi/whatsmeow => ../whatsmeow
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.52
-	github.com/mdp/qrterminal/v3 v3.2.1
 	go.mau.fi/whatsmeow v0.0.0-00010101000000-000000000000
 )
 
@@ -28,8 +27,6 @@ require (
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/sync v0.23.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
-	golang.org/x/term v0.46.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	rsc.io/qr v0.2.0 // indirect
 )
