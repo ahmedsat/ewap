@@ -149,6 +149,68 @@ func TestListAccountsMergesDevicesAndMeta(t *testing.T) {
 	}
 }
 
+func TestKVIsIsolatedPerAccount(t *testing.T) {
+	ctx := context.Background()
+	st := openMemory(t)
+
+	if err := st.SetKV(ctx, "a@s.whatsapp.net", "cursor", []byte("1")); err != nil {
+		t.Fatalf("SetKV(a): %v", err)
+	}
+	if err := st.SetKV(ctx, "b@s.whatsapp.net", "cursor", []byte("2")); err != nil {
+		t.Fatalf("SetKV(b): %v", err)
+	}
+
+	a, err := st.GetKV(ctx, "a@s.whatsapp.net", "cursor")
+	if err != nil || string(a) != "1" {
+		t.Fatalf("GetKV(a) = %q, %v; want 1", a, err)
+	}
+	b, err := st.GetKV(ctx, "b@s.whatsapp.net", "cursor")
+	if err != nil || string(b) != "2" {
+		t.Fatalf("GetKV(b) = %q, %v; want 2", b, err)
+	}
+
+	if err := st.DeleteKV(ctx, "a@s.whatsapp.net", "cursor"); err != nil {
+		t.Fatalf("DeleteKV(a): %v", err)
+	}
+	if a, err := st.GetKV(ctx, "a@s.whatsapp.net", "cursor"); err != nil || a != nil {
+		t.Fatalf("GetKV(a) after delete = %q, %v; want nil, nil", a, err)
+	}
+	if b, err := st.GetKV(ctx, "b@s.whatsapp.net", "cursor"); err != nil || string(b) != "2" {
+		t.Fatalf("GetKV(b) after deleting a = %q, %v; want 2", b, err)
+	}
+}
+
+func TestTouchAccount(t *testing.T) {
+	ctx := context.Background()
+	st := openMemory(t)
+	seedDevice(t, st, "201111111111", 1)
+
+	jid := "201111111111@s.whatsapp.net"
+	if err := st.PutAccountMeta(ctx, store.AccountRecord{
+		JID:       jid,
+		Phone:     "+201111111111",
+		Label:     "work",
+		CreatedAt: time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("PutAccountMeta: %v", err)
+	}
+
+	touched := time.Date(2026, 11, 12, 9, 30, 0, 0, time.UTC)
+	if err := st.TouchAccount(ctx, jid, touched); err != nil {
+		t.Fatalf("TouchAccount: %v", err)
+	}
+	accounts, err := st.ListAccounts(ctx)
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if !accounts[0].LastConnectedAt.Equal(touched) {
+		t.Fatalf("LastConnectedAt = %v, want %v", accounts[0].LastConnectedAt, touched)
+	}
+	if !accounts[0].CreatedAt.Equal(time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("CreatedAt changed: %v", accounts[0].CreatedAt)
+	}
+}
+
 func TestOpenCreatesPrivateFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wa.db")
 	st, err := store.OpenSQLite(context.Background(), path, nil)
