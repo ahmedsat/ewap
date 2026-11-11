@@ -1,0 +1,11 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - gofmt
+    - goimports
+    - misspell
+
+issues:
+  exclude-use-default: false
