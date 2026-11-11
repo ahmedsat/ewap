@@ -12,6 +12,8 @@ var (
 	ErrNotConnected     = errors.New("ewap: client is not connected")
 	ErrNotPaired        = errors.New("ewap: account is not paired")
 	ErrAlreadyPaired    = errors.New("ewap: account is already paired")
+	ErrLoggedOut        = errors.New("ewap: account is logged out")
+	ErrBanned           = errors.New("ewap: account is banned")
 	ErrAccountNotFound  = errors.New("ewap: account not found")
 	ErrAmbiguousAccount = errors.New("ewap: account reference is ambiguous")
 	ErrAccountInUse     = errors.New("ewap: account is already connected")

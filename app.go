@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ahmedsat/ewap/internal/engine"
 	"github.com/ahmedsat/ewap/store"
 	"github.com/ahmedsat/ewap/types"
 )
@@ -20,7 +21,11 @@ type App struct {
 	opts     Options
 	store    *store.SQLStore
 	accounts map[string]*Account // keyed by user JID string
+	live     map[*Account]struct{}
 	closed   bool
+
+	// connFactory is overridden by tests to avoid a real network client.
+	connFactory func(*store.Device) (engine.Conn, error)
 }
 
 // Open opens (or creates) the SQLite database at path and prepares it for use.
@@ -51,6 +56,7 @@ func Open(ctx context.Context, path string, opts ...Option) (*App, error) {
 		opts:     options,
 		store:    st,
 		accounts: make(map[string]*Account),
+		live:     make(map[*Account]struct{}),
 	}, nil
 }
 
@@ -110,15 +116,19 @@ func (a *App) NewAccount(ctx context.Context, opts AccountOptions) (*Account, er
 	if err != nil {
 		return nil, err
 	}
-	return &Account{
+	acc := &Account{
 		app: a,
 		dev: dev,
 		meta: store.AccountRecord{
 			Label:     opts.Label,
 			CreatedAt: time.Now(),
 		},
-		state: types.AccountWaitingForPair,
-	}, nil
+		state:   types.AccountWaitingForPair,
+		stateCh: make(chan struct{}),
+		workers: newWorkerSet(),
+	}
+	a.track(acc)
+	return acc, nil
 }
 
 // Close stops all accounts and closes the database. It is safe to call more
@@ -130,7 +140,15 @@ func (a *App) Close() error {
 		return nil
 	}
 	a.closed = true
+	accounts := make([]*Account, 0, len(a.live))
+	for acc := range a.live {
+		accounts = append(accounts, acc)
+	}
 	a.mu.Unlock()
+
+	for _, acc := range accounts {
+		acc.Stop()
+	}
 	return a.store.Close()
 }
 
@@ -151,12 +169,43 @@ func (a *App) handleFor(rec store.AccountRecord) *Account {
 		return acc
 	}
 	acc := &Account{
-		app:   a,
-		meta:  rec,
-		state: types.AccountStopped,
+		app:     a,
+		meta:    rec,
+		state:   types.AccountStopped,
+		stateCh: make(chan struct{}),
+		workers: newWorkerSet(),
 	}
 	a.accounts[rec.JID] = acc
+	a.live[acc] = struct{}{}
 	return acc
+}
+
+// registerAccount makes a newly paired handle the canonical one for jid.
+func (a *App) registerAccount(jid string, acc *Account) {
+	a.mu.Lock()
+	a.accounts[jid] = acc
+	a.live[acc] = struct{}{}
+	a.mu.Unlock()
+}
+
+func (a *App) unregisterAccount(jid string, acc *Account) {
+	a.mu.Lock()
+	delete(a.accounts, jid)
+	delete(a.live, acc)
+	a.mu.Unlock()
+}
+
+func (a *App) track(acc *Account) {
+	a.mu.Lock()
+	a.live[acc] = struct{}{}
+	a.mu.Unlock()
+}
+
+func (a *App) newConn(dev *store.Device) (engine.Conn, error) {
+	if a.connFactory != nil {
+		return a.connFactory(dev)
+	}
+	return engine.New(dev.Unwrap(), a.opts.Logger)
 }
 
 func (a *App) accountValue(rec store.AccountRecord) types.Account {

@@ -1,8 +1,13 @@
 package ewap
 
 import (
+	"context"
+	"fmt"
+	"math/rand/v2"
 	"sync"
+	"time"
 
+	"github.com/ahmedsat/ewap/internal/engine"
 	"github.com/ahmedsat/ewap/store"
 	"github.com/ahmedsat/ewap/types"
 )
@@ -16,6 +21,22 @@ type Account struct {
 	meta  store.AccountRecord
 	state types.AccountState
 	dev   *store.Device
+
+	// opMu serializes lifecycle operations. It is never held across a wait.
+	opMu   sync.Mutex
+	conn   engine.Conn
+	handle uint32
+	runCtx context.Context
+	cancel context.CancelFunc
+
+	// workers tracks pairing and reconnect goroutines so Stop can drain them.
+	workers *workerSet
+
+	attempts        int
+	reconnectActive bool
+
+	// stateCh is closed and replaced on every state change, waking waiters.
+	stateCh chan struct{}
 }
 
 // Me returns a snapshot of the account's identity and state.
@@ -57,8 +78,670 @@ func (a *Account) Label() string {
 	return a.meta.Label
 }
 
+// Start connects a paired account and waits until it is authenticated. An
+// unpaired account has no session to connect: Start moves it to
+// WaitingForPair and returns nil, and PairQR or PairPhone performs the link.
+func (a *Account) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return err
+	}
+
+	a.opMu.Lock()
+	switch a.State() {
+	case types.AccountLoggedOut:
+		a.opMu.Unlock()
+		return ErrLoggedOut
+	case types.AccountBanned:
+		a.opMu.Unlock()
+		return ErrBanned
+	}
+	a.mu.RLock()
+	running := a.cancel != nil
+	a.mu.RUnlock()
+	if running {
+		paired := a.Me().Paired
+		a.opMu.Unlock()
+		if !paired {
+			return nil
+		}
+		return a.waitConnected(ctx)
+	}
+	if !a.Me().Paired {
+		a.setState(types.AccountWaitingForPair)
+		a.opMu.Unlock()
+		return nil
+	}
+	if err := a.setupLocked(ctx); err != nil {
+		a.opMu.Unlock()
+		return err
+	}
+	a.mu.RLock()
+	conn, runCtx := a.conn, a.runCtx
+	a.mu.RUnlock()
+	a.setState(types.AccountConnecting)
+	a.opMu.Unlock()
+
+	if err := conn.Connect(runCtx); err != nil {
+		a.opMu.Lock()
+		a.teardownLocked()
+		a.setState(types.AccountStopped)
+		a.opMu.Unlock()
+		return fmt.Errorf("ewap: connect account: %w", err)
+	}
+	return a.waitConnected(ctx)
+}
+
+// Stop disconnects the account and stops its reconnect loop. It is idempotent.
+func (a *Account) Stop() {
+	a.opMu.Lock()
+	a.teardownLocked()
+	if state := a.State(); state != types.AccountLoggedOut && state != types.AccountBanned {
+		a.setState(types.AccountStopped)
+	}
+	a.workers.close()
+	a.opMu.Unlock()
+	a.workers.wait()
+}
+
+// Restart stops and starts the account again.
+func (a *Account) Restart(ctx context.Context) error {
+	a.Stop()
+	return a.Start(ctx)
+}
+
+// Logout unlinks the device from WhatsApp and deletes its local session. If the
+// account is offline, the local session is deleted without contacting WhatsApp.
+func (a *Account) Logout(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return err
+	}
+
+	a.opMu.Lock()
+	me := a.Me()
+	if !me.Paired {
+		a.teardownLocked()
+		a.setState(types.AccountLoggedOut)
+		a.workers.close()
+		a.opMu.Unlock()
+		a.workers.wait()
+		return nil
+	}
+	if err := a.resolveDeviceLocked(ctx); err != nil {
+		a.opMu.Unlock()
+		return err
+	}
+
+	conn := a.connSnapshot()
+	if conn != nil && conn.IsLoggedIn() {
+		if err := conn.Logout(ctx); err != nil {
+			a.opMu.Unlock()
+			return fmt.Errorf("ewap: logout account: %w", err)
+		}
+	}
+	// The engine usually deletes the device as part of Logout. Delete it again
+	// so the offline path and test engines behave the same way.
+	if dev := a.deviceSnapshot(); dev != nil {
+		if err := a.app.store.DeleteDevice(ctx, dev); err != nil {
+			a.opMu.Unlock()
+			return err
+		}
+	}
+	a.teardownLocked()
+	a.setState(types.AccountLoggedOut)
+	a.workers.close()
+	a.opMu.Unlock()
+	a.workers.wait()
+
+	if !me.JID.IsEmpty() {
+		if err := a.app.store.DeleteAccountMeta(ctx, me.JID.String()); err != nil {
+			return err
+		}
+		a.app.unregisterAccount(me.JID.String(), a)
+	}
+	return nil
+}
+
+// WaitForState blocks until the account reaches one of states. With no states,
+// it returns the current state immediately.
+func (a *Account) WaitForState(ctx context.Context, states ...types.AccountState) (types.AccountState, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		a.mu.RLock()
+		current := a.state
+		ch := a.stateCh
+		a.mu.RUnlock()
+
+		if len(states) == 0 || containsState(states, current) {
+			return current, nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return current, ctx.Err()
+		}
+	}
+}
+
+// WaitPaired blocks until the account is connected, then returns nil.
+func (a *Account) WaitPaired(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.waitConnected(ctx)
+}
+
+// PairQR starts the QR link flow and streams frames until the code is scanned,
+// the code expires, the account is stopped, or ctx is cancelled.
+func (a *Account) PairQR(ctx context.Context) (<-chan types.PairQR, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+
+	a.opMu.Lock()
+	if a.Me().Paired {
+		a.opMu.Unlock()
+		return nil, ErrAlreadyPaired
+	}
+	if err := a.setupLocked(ctx); err != nil {
+		a.opMu.Unlock()
+		return nil, err
+	}
+	a.mu.RLock()
+	conn, runCtx := a.conn, a.runCtx
+	a.mu.RUnlock()
+	a.setState(types.AccountConnecting)
+	// Register the stream worker while opMu is held: Stop cannot begin its
+	// closeAndWait until we release it, so the Add is never racing a Wait.
+	a.workers.add()
+	a.opMu.Unlock()
+
+	pairCtx, pairCancel := context.WithCancel(runCtx)
+	stopLink := context.AfterFunc(ctx, pairCancel)
+
+	items, err := conn.PairQR(runCtx, pairCtx)
+	if err != nil {
+		a.workers.done()
+		stopLink()
+		pairCancel()
+		a.endPairing()
+		return nil, fmt.Errorf("ewap: start QR pairing: %w", err)
+	}
+
+	out := make(chan types.PairQR)
+	go func() {
+		defer a.workers.done()
+		defer close(out)
+		defer a.endPairing()
+		defer stopLink()
+		defer pairCancel()
+
+		index := 0
+		for item := range items {
+			if item.Event != engine.QREventCode {
+				continue
+			}
+			frame := types.PairQR{
+				Code:      item.Code,
+				Index:     index,
+				ExpiresIn: item.Timeout,
+			}
+			index++
+			select {
+			case out <- frame:
+			case <-ctx.Done():
+				return
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+// PairPhone requests an alphanumeric pairing code for phone, to be entered on
+// the primary device. It returns the code and its expiry.
+func (a *Account) PairPhone(ctx context.Context, phone string) (string, time.Time, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return "", time.Time{}, err
+	}
+	user, err := types.NormalizePhone(phone)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+
+	a.opMu.Lock()
+	if a.Me().Paired {
+		a.opMu.Unlock()
+		return "", time.Time{}, ErrAlreadyPaired
+	}
+	if err := a.setupLocked(ctx); err != nil {
+		a.opMu.Unlock()
+		return "", time.Time{}, err
+	}
+	a.mu.RLock()
+	conn, runCtx := a.conn, a.runCtx
+	a.mu.RUnlock()
+	a.setState(types.AccountConnecting)
+	a.workers.add()
+	a.opMu.Unlock()
+
+	type result struct {
+		code    string
+		expires time.Time
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer a.workers.done()
+		code, expires, err := conn.PairPhone(runCtx, user)
+		done <- result{code: code, expires: expires, err: err}
+	}()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			a.endPairing()
+			return "", time.Time{}, fmt.Errorf("ewap: request pairing code: %w", r.err)
+		}
+		return r.code, r.expires, nil
+	case <-ctx.Done():
+		a.endPairing()
+		return "", time.Time{}, ctx.Err()
+	}
+}
+
 func (a *Account) update(rec store.AccountRecord) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.meta = rec
+}
+
+func (a *Account) setState(state types.AccountState) {
+	a.mu.Lock()
+	if a.state == state {
+		a.mu.Unlock()
+		return
+	}
+	a.state = state
+	close(a.stateCh)
+	a.stateCh = make(chan struct{})
+	a.mu.Unlock()
+}
+
+func containsState(states []types.AccountState, want types.AccountState) bool {
+	for _, state := range states {
+		if state == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Account) waitConnected(ctx context.Context) error {
+	state, err := a.WaitForState(ctx,
+		types.AccountConnected,
+		types.AccountLoggedOut,
+		types.AccountBanned,
+		types.AccountStopped,
+	)
+	switch state {
+	case types.AccountConnected:
+		return nil
+	case types.AccountLoggedOut:
+		return ErrLoggedOut
+	case types.AccountBanned:
+		return ErrBanned
+	case types.AccountStopped:
+		if err != nil {
+			return err
+		}
+		return ErrNotConnected
+	}
+	return err
+}
+
+// setupLocked creates the engine connection and event handler if they are not
+// already live. The caller must hold opMu.
+func (a *Account) setupLocked(ctx context.Context) error {
+	a.mu.RLock()
+	live := a.conn != nil
+	a.mu.RUnlock()
+	if live {
+		return nil
+	}
+	// A previous Stop closed the worker set; this session starts a new one.
+	a.workers.reopen()
+	if err := a.resolveDeviceLocked(ctx); err != nil {
+		return err
+	}
+	dev := a.deviceSnapshot()
+	runCtx, cancel := context.WithCancel(context.Background())
+	conn, err := a.app.newConn(dev)
+	if err != nil {
+		cancel()
+		return err
+	}
+	handle := conn.AddEventHandler(a.handleEvent)
+
+	a.mu.Lock()
+	a.runCtx = runCtx
+	a.cancel = cancel
+	a.conn = conn
+	a.handle = handle
+	a.attempts = 0
+	a.reconnectActive = false
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *Account) resolveDeviceLocked(ctx context.Context) error {
+	if a.deviceSnapshot() != nil {
+		return nil
+	}
+	a.mu.RLock()
+	user := parseOrEmpty(a.meta.JID)
+	a.mu.RUnlock()
+	if user.IsEmpty() {
+		return ErrNotPaired
+	}
+	dev, err := a.app.store.DeviceByUser(ctx, user)
+	if err != nil {
+		return err
+	}
+	if dev == nil {
+		return ErrAccountNotFound
+	}
+	a.mu.Lock()
+	if a.dev == nil {
+		a.dev = dev
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *Account) deviceSnapshot() *store.Device {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.dev
+}
+
+func (a *Account) connSnapshot() engine.Conn {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.conn
+}
+
+// teardownLocked disconnects and forgets the engine connection. It is safe to
+// call concurrently and must not be run inside a whatsmeow event handler,
+// because removing a handler from within dispatch deadlocks.
+func (a *Account) teardownLocked() {
+	a.mu.Lock()
+	cancel, conn, handle := a.cancel, a.conn, a.handle
+	a.cancel = nil
+	a.runCtx = nil
+	a.conn = nil
+	a.handle = 0
+	a.attempts = 0
+	a.reconnectActive = false
+	a.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		conn.Disconnect()
+		if handle != 0 {
+			conn.RemoveEventHandler(handle)
+		}
+	}
+}
+
+// haltLocked drops the connection without calling back into the engine
+// synchronously. It is used for fatal server events, where the engine may be
+// inside its own event dispatch and must not be asked to remove the handler.
+func (a *Account) haltLocked() {
+	a.mu.Lock()
+	cancel, conn, handle := a.cancel, a.conn, a.handle
+	a.cancel = nil
+	a.runCtx = nil
+	a.conn = nil
+	a.handle = 0
+	a.attempts = 0
+	a.reconnectActive = false
+	a.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if conn == nil {
+		return
+	}
+	cleanup := func() {
+		conn.Disconnect()
+		if handle != 0 {
+			conn.RemoveEventHandler(handle)
+		}
+	}
+	if a.workers.add() {
+		go func() {
+			defer a.workers.done()
+			cleanup()
+		}()
+		return
+	}
+	go cleanup()
+}
+
+func (a *Account) endPairing() {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	a.mu.RLock()
+	cancel := a.cancel
+	a.mu.RUnlock()
+	if cancel == nil || a.Me().Paired {
+		return
+	}
+	a.teardownLocked()
+	a.setState(types.AccountWaitingForPair)
+}
+
+func (a *Account) handleEvent(raw any) {
+	a.mu.RLock()
+	running := a.cancel != nil
+	a.mu.RUnlock()
+	if !running {
+		return
+	}
+
+	switch ev := raw.(type) {
+	case engine.Connected:
+		a.mu.Lock()
+		a.attempts = 0
+		a.mu.Unlock()
+		a.setState(types.AccountConnected)
+		a.touch()
+	case engine.Disconnected:
+		a.scheduleReconnect()
+	case engine.PairSuccess:
+		a.handlePairSuccess(ev)
+	case engine.PairError:
+		a.app.opts.Logger.Warn("ewap: pairing failed", "error", ev.Err)
+		a.setState(types.AccountWaitingForPair)
+	case engine.LoggedOut:
+		a.app.opts.Logger.Warn("ewap: account logged out", "reason", ev.Reason)
+		a.setState(types.AccountLoggedOut)
+		a.shutdownFromEvent()
+	case engine.StreamReplaced:
+		a.app.opts.Logger.Warn("ewap: session replaced by another client")
+		a.setState(types.AccountLoggedOut)
+		a.shutdownFromEvent()
+	case engine.TemporaryBan:
+		a.app.opts.Logger.Warn("ewap: account temporarily banned", "code", ev.Code, "expires_in", ev.Expire)
+		a.setState(types.AccountBanned)
+		a.shutdownFromEvent()
+	}
+}
+
+func (a *Account) shutdownFromEvent() {
+	a.haltLocked()
+}
+
+func (a *Account) handlePairSuccess(ev engine.PairSuccess) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	user := ev.ID.ToNonAD()
+	phone := types.Phone(user)
+
+	a.mu.Lock()
+	dev := a.dev
+	label := a.meta.Label
+	created := a.meta.CreatedAt
+	a.mu.Unlock()
+
+	if dev != nil {
+		dev.SetJID(ev.ID)
+		if err := a.app.store.SaveDevice(ctx, dev); err != nil {
+			a.app.opts.Logger.Error("ewap: save paired device", "error", err)
+		}
+	}
+	if created.IsZero() {
+		created = time.Now()
+	}
+	if label == "" {
+		label = phone
+	}
+	rec := store.AccountRecord{
+		JID:       user.String(),
+		DeviceJID: ev.ID.String(),
+		Phone:     phone,
+		Label:     label,
+		Platform:  ev.Platform,
+		Paired:    true,
+		CreatedAt: created,
+	}
+	if dev != nil {
+		rec.PushName = dev.PushName()
+	}
+	if err := a.app.store.PutAccountMeta(ctx, rec); err != nil {
+		a.app.opts.Logger.Error("ewap: save paired account", "error", err)
+		return
+	}
+
+	a.mu.Lock()
+	a.meta = rec
+	a.mu.Unlock()
+	a.app.registerAccount(rec.JID, a)
+	a.setState(types.AccountConnecting)
+}
+
+func (a *Account) touch() {
+	jid := a.JID()
+	if jid.IsEmpty() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now()
+	if err := a.app.store.TouchAccount(ctx, jid.String(), now); err != nil {
+		a.app.opts.Logger.Warn("ewap: record connection time", "error", err)
+	}
+	a.mu.Lock()
+	a.meta.LastConnectedAt = now
+	a.mu.Unlock()
+}
+
+func (a *Account) scheduleReconnect() {
+	policy := a.app.opts.Reconnect
+	if !policy.Enabled {
+		a.setState(types.AccountStopped)
+		return
+	}
+
+	a.mu.Lock()
+	if a.cancel == nil || a.reconnectActive {
+		a.mu.Unlock()
+		return
+	}
+	if policy.MaxAttempts > 0 && a.attempts >= policy.MaxAttempts {
+		a.mu.Unlock()
+		a.setState(types.AccountStopped)
+		return
+	}
+	a.attempts++
+	attempt := a.attempts
+	a.reconnectActive = true
+	runCtx := a.runCtx
+	if !a.workers.add() {
+		a.reconnectActive = false
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
+
+	a.setState(types.AccountBackoff)
+	delay := backoffDelay(policy, attempt)
+
+	go func() {
+		defer a.workers.done()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-runCtx.Done():
+			a.mu.Lock()
+			a.reconnectActive = false
+			a.mu.Unlock()
+			return
+		}
+
+		a.mu.Lock()
+		a.reconnectActive = false
+		conn, ctx := a.conn, a.runCtx
+		a.mu.Unlock()
+		if conn == nil || ctx == nil {
+			return
+		}
+		a.setState(types.AccountConnecting)
+		if err := conn.Connect(ctx); err != nil {
+			a.app.opts.Logger.Warn("ewap: reconnect failed", "error", err)
+			a.scheduleReconnect()
+		}
+	}()
+}
+
+func backoffDelay(policy ReconnectPolicy, attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := policy.MinBackoff
+	for i := 1; i < attempt && delay < policy.MaxBackoff; i++ {
+		delay *= 2
+		if delay > policy.MaxBackoff {
+			delay = policy.MaxBackoff
+		}
+	}
+	// Add upward jitter so many accounts do not reconnect in lockstep. The
+	// delay never drops below MinBackoff.
+	if quarter := delay / 4; quarter > 0 {
+		delay += time.Duration(rand.Int64N(int64(quarter)) + 1)
+	}
+	if delay > policy.MaxBackoff {
+		delay = policy.MaxBackoff
+	}
+	return delay
 }
