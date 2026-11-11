@@ -1,0 +1,223 @@
+// Package engine is the only package that imports whatsmeow. It exposes the
+// small, testable seam ewap uses to drive a session, and translates whatsmeow's
+// event structs into engine-owned events so no whatsmeow type leaks upward.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"runtime"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	waStore "go.mau.fi/whatsmeow/store"
+	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+
+	"github.com/ahmedsat/ewap/internal/whatslog"
+)
+
+// QRItem is one frame (or terminal status) from the pairing channel.
+type QRItem struct {
+	Event   string
+	Code    string
+	Timeout time.Duration
+	Error   error
+}
+
+// QR channel events, mirroring whatsmeow's string values.
+const (
+	QREventCode    = "code"
+	QREventError   = "error"
+	QREventSuccess = "success"
+	QREventTimeout = "timeout"
+)
+
+// PairingCodeTTL is the documented lifetime of a phone pairing code. WhatsApp
+// closes the login websocket after roughly 160 seconds, so the code cannot be
+// used after that.
+const PairingCodeTTL = 160 * time.Second
+
+// Engine events. The account layer consumes these instead of whatsmeow events.
+type (
+	Connected      struct{}
+	Disconnected   struct{}
+	StreamReplaced struct{}
+	LoggedOut      struct {
+		OnConnect bool
+		Reason    string
+	}
+	TemporaryBan struct {
+		Code   int
+		Expire time.Duration
+	}
+	PairSuccess struct {
+		ID       waTypes.JID
+		LID      waTypes.JID
+		Platform string
+	}
+	PairError struct {
+		Err error
+	}
+	QR struct {
+		Codes []string
+	}
+)
+
+// Conn is the session interface the account layer drives. It is deliberately
+// narrow: everything here can be implemented by a fake in tests.
+type Conn interface {
+	Connect(ctx context.Context) error
+	Disconnect()
+	Logout(ctx context.Context) error
+	IsConnected() bool
+	IsLoggedIn() bool
+
+	PairQR(connCtx, pairCtx context.Context) (<-chan QRItem, error)
+	PairPhone(connCtx context.Context, phone string) (string, time.Time, error)
+
+	AddEventHandler(handler func(any)) uint32
+	RemoveEventHandler(id uint32)
+}
+
+// New wraps a whatsmeow device in a Conn. Automatic reconnection is disabled:
+// ewap owns the reconnect policy and state machine.
+func New(device *waStore.Device, logger *slog.Logger) (Conn, error) {
+	if device == nil {
+		return nil, errors.New("ewap: engine: nil device")
+	}
+	cli := whatsmeow.NewClient(device, whatslog.New(logger))
+	cli.EnableAutoReconnect = false
+	cli.InitialAutoReconnect = false
+	return &realConn{cli: cli}, nil
+}
+
+type realConn struct {
+	cli *whatsmeow.Client
+}
+
+func (c *realConn) Connect(ctx context.Context) error {
+	if err := c.cli.ConnectContext(ctx); err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+		return err
+	}
+	return nil
+}
+
+func (c *realConn) Disconnect() { c.cli.Disconnect() }
+
+func (c *realConn) Logout(ctx context.Context) error { return c.cli.Logout(ctx) }
+
+func (c *realConn) IsConnected() bool { return c.cli.IsConnected() }
+
+func (c *realConn) IsLoggedIn() bool { return c.cli.IsLoggedIn() }
+
+func (c *realConn) AddEventHandler(handler func(any)) uint32 {
+	return c.cli.AddEventHandler(func(raw any) {
+		if ev := translate(raw); ev != nil {
+			handler(ev)
+		}
+	})
+}
+
+func (c *realConn) RemoveEventHandler(id uint32) { c.cli.RemoveEventHandler(id) }
+
+func (c *realConn) PairQR(connCtx, pairCtx context.Context) (<-chan QRItem, error) {
+	ch, err := c.cli.GetQRChannel(pairCtx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.cli.ConnectContext(connCtx); err != nil {
+		return nil, fmt.Errorf("ewap: connect for pairing: %w", err)
+	}
+
+	out := make(chan QRItem)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case item, ok := <-ch:
+				if !ok {
+					return
+				}
+				select {
+				case out <- QRItem{Event: item.Event, Code: item.Code, Timeout: item.Timeout, Error: item.Error}:
+				case <-pairCtx.Done():
+					return
+				}
+			case <-pairCtx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (c *realConn) PairPhone(connCtx context.Context, phone string) (string, time.Time, error) {
+	// PairPhone must be sent after the login websocket is ready. whatsmeow
+	// signals readiness with the first QR event; wait for it with a temporary
+	// handler instead of a QR channel, which would close the socket when its
+	// context ends.
+	ready := make(chan struct{}, 1)
+	handler := c.cli.AddEventHandler(func(raw any) {
+		if _, ok := raw.(*events.QR); ok {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer c.cli.RemoveEventHandler(handler)
+
+	if err := c.cli.ConnectContext(connCtx); err != nil {
+		return "", time.Time{}, fmt.Errorf("ewap: connect for pairing: %w", err)
+	}
+	select {
+	case <-ready:
+	case <-connCtx.Done():
+		return "", time.Time{}, connCtx.Err()
+	}
+
+	code, err := c.cli.PairPhone(connCtx, phone, false, whatsmeow.PairClientChrome, pairDisplayName())
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return code, time.Now().Add(PairingCodeTTL), nil
+}
+
+// pairDisplayName returns a browser/OS string WhatsApp accepts for phone
+// pairing. The server validates the format, so this cannot be the library name.
+func pairDisplayName() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "Chrome (Windows)"
+	case "darwin":
+		return "Chrome (macOS)"
+	default:
+		return "Chrome (Linux)"
+	}
+}
+
+func translate(raw any) any {
+	switch ev := raw.(type) {
+	case *events.Connected:
+		return Connected{}
+	case *events.Disconnected:
+		return Disconnected{}
+	case *events.LoggedOut:
+		return LoggedOut{OnConnect: ev.OnConnect, Reason: ev.Reason.String()}
+	case *events.StreamReplaced:
+		return StreamReplaced{}
+	case *events.TemporaryBan:
+		return TemporaryBan{Code: int(ev.Code), Expire: ev.Expire}
+	case *events.PairSuccess:
+		return PairSuccess{ID: ev.ID, LID: ev.LID, Platform: ev.Platform}
+	case *events.PairError:
+		return PairError{Err: ev.Error}
+	case *events.QR:
+		return QR{Codes: ev.Codes}
+	default:
+		return nil
+	}
+}
