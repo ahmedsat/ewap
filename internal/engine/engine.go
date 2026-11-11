@@ -64,6 +64,16 @@ type (
 	QR struct {
 		Codes []string
 	}
+	// UndecryptableMessage is a message whose ciphertext could not be opened.
+	// It is surfaced as an unknown message instead of being dropped.
+	UndecryptableMessage struct {
+		Chat          waTypes.JID
+		Sender        waTypes.JID
+		ID            waTypes.MessageID
+		Timestamp     time.Time
+		IsFromMe      bool
+		IsUnavailable bool
+	}
 )
 
 // Conn is the session interface the account layer drives. It is deliberately
@@ -217,6 +227,20 @@ func translate(raw any) any {
 		return PairError{Err: ev.Error}
 	case *events.QR:
 		return QR{Codes: ev.Codes}
+	case *events.Message:
+		if msg := parseMessage(ev); msg != nil {
+			return msg
+		}
+		return nil
+	case *events.UndecryptableMessage:
+		return UndecryptableMessage{
+			Chat:          ev.Info.Chat,
+			Sender:        ev.Info.Sender,
+			ID:            ev.Info.ID,
+			Timestamp:     ev.Info.Timestamp,
+			IsFromMe:      ev.Info.IsFromMe,
+			IsUnavailable: ev.IsUnavailable,
+		}
 	default:
 		return nil
 	}
