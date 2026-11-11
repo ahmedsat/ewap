@@ -32,6 +32,12 @@ type Account struct {
 	// workers tracks pairing and reconnect goroutines so Stop can drain them.
 	workers *workerSet
 
+	// bus is created with the account and survives restarts. queue and stopCh
+	// belong to one session; closeSession tears them down.
+	bus    *eventBus
+	queue  *eventQueue
+	stopCh chan struct{}
+
 	attempts        int
 	reconnectActive bool
 
@@ -76,6 +82,35 @@ func (a *Account) Label() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.meta.Label
+}
+
+// Subscribe returns a channel of events for this account. Close the
+// subscription when done. Subscriptions are closed by Stop and must be
+// re-created after a restart.
+func (a *Account) Subscribe(opts ...SubOption) *Subscription {
+	return a.bus.subscribe(opts...)
+}
+
+// On registers a handler for every event. Handlers survive Stop/Start. The
+// returned function unregisters the handler.
+func (a *Account) On(handler func(Event)) func() {
+	if handler == nil {
+		return func() {}
+	}
+	return a.bus.on(handler)
+}
+
+// OnMessage registers a handler for newly stored messages. It is a convenience
+// wrapper around On.
+func (a *Account) OnMessage(handler func(IncomingMessage)) func() {
+	if handler == nil {
+		return func() {}
+	}
+	return a.bus.on(func(ev Event) {
+		if msg, ok := ev.(IncomingMessage); ok {
+			handler(msg)
+		}
+	})
 }
 
 // Start connects a paired account and waits until it is authenticated. An
@@ -376,10 +411,59 @@ func (a *Account) setState(state types.AccountState) {
 		a.mu.Unlock()
 		return
 	}
+	from := a.state
 	a.state = state
 	close(a.stateCh)
 	a.stateCh = make(chan struct{})
 	a.mu.Unlock()
+	a.emit(StateChanged{From: from, To: state})
+}
+
+// emit publishes ev to the account's bus. It is safe before Start, during
+// Stop, and after the session ended; delivery is simply skipped when no
+// session is live.
+func (a *Account) emit(ev Event) {
+	a.mu.RLock()
+	bus, done := a.bus, a.stopCh
+	a.mu.RUnlock()
+	if bus == nil {
+		return
+	}
+	bus.publish(ev, done)
+}
+
+// closeSession stops the dispatch goroutine and closes every subscription. It
+// is idempotent: the queue and stop channel are cleared the first time.
+func (a *Account) closeSession() {
+	if a.bus != nil {
+		a.bus.closeAll()
+	}
+	a.mu.Lock()
+	q := a.queue
+	stop := a.stopCh
+	a.queue = nil
+	a.stopCh = make(chan struct{})
+	a.mu.Unlock()
+
+	if stop != nil {
+		close(stop)
+	}
+	if q != nil {
+		q.close()
+	}
+}
+
+// dispatch is the single goroutine that consumes one session's events. All
+// persistence and fan-out happens here, in arrival order.
+func (a *Account) dispatch(q *eventQueue) {
+	defer a.workers.done()
+	for {
+		raw, ok := q.pop()
+		if !ok {
+			return
+		}
+		a.processEvent(raw)
+	}
 }
 
 func containsState(states []types.AccountState, want types.AccountState) bool {
@@ -442,9 +526,16 @@ func (a *Account) setupLocked(ctx context.Context) error {
 	a.cancel = cancel
 	a.conn = conn
 	a.handle = handle
+	a.queue = newEventQueue()
+	a.stopCh = make(chan struct{})
 	a.attempts = 0
 	a.reconnectActive = false
+	q := a.queue
 	a.mu.Unlock()
+
+	a.bus.reopen()
+	a.workers.add()
+	go a.dispatch(q)
 	return nil
 }
 
@@ -508,6 +599,7 @@ func (a *Account) teardownLocked() {
 			conn.RemoveEventHandler(handle)
 		}
 	}
+	a.closeSession()
 }
 
 // haltLocked drops the connection without calling back into the engine
@@ -527,6 +619,7 @@ func (a *Account) haltLocked() {
 	if cancel != nil {
 		cancel()
 	}
+	a.closeSession()
 	if conn == nil {
 		return
 	}
@@ -559,41 +652,124 @@ func (a *Account) endPairing() {
 	a.setState(types.AccountWaitingForPair)
 }
 
+// handleEvent is called on whatsmeow's dispatch goroutine. It only enqueues, so
+// a slow subscriber can never stall the engine's event loop.
 func (a *Account) handleEvent(raw any) {
 	a.mu.RLock()
-	running := a.cancel != nil
+	q, running := a.queue, a.cancel != nil
 	a.mu.RUnlock()
-	if !running {
+	if !running || q == nil {
 		return
 	}
+	q.push(raw)
+}
 
+// processEvent runs on the account's single dispatch goroutine. It applies the
+// event to the session, persists messages, and then fans out public events.
+func (a *Account) processEvent(raw any) {
 	switch ev := raw.(type) {
 	case engine.Connected:
 		a.mu.Lock()
 		a.attempts = 0
 		a.mu.Unlock()
-		a.setState(types.AccountConnected)
+		// Record LastSeen before announcing Connected so a Start that unblocks
+		// on the state change already sees the timestamp.
 		a.touch()
+		a.setState(types.AccountConnected)
+		a.emit(Connected{})
 	case engine.Disconnected:
 		a.scheduleReconnect()
+		a.emit(Disconnected{WillReconnect: a.State() == types.AccountBackoff})
 	case engine.PairSuccess:
 		a.handlePairSuccess(ev)
+		a.emit(PairSuccess{Phone: types.Phone(ev.ID.ToNonAD())})
 	case engine.PairError:
 		a.app.opts.Logger.Warn("ewap: pairing failed", "error", ev.Err)
 		a.setState(types.AccountWaitingForPair)
+		a.emit(PairFailed{Err: ev.Err, Retryable: true})
 	case engine.LoggedOut:
 		a.app.opts.Logger.Warn("ewap: account logged out", "reason", ev.Reason)
 		a.setState(types.AccountLoggedOut)
+		a.emit(LoggedOut{Reason: ev.Reason, Permanent: true})
 		a.shutdownFromEvent()
 	case engine.StreamReplaced:
 		a.app.opts.Logger.Warn("ewap: session replaced by another client")
 		a.setState(types.AccountLoggedOut)
+		a.emit(LoggedOut{Reason: "stream replaced", Permanent: true})
 		a.shutdownFromEvent()
 	case engine.TemporaryBan:
 		a.app.opts.Logger.Warn("ewap: account temporarily banned", "code", ev.Code, "expires_in", ev.Expire)
 		a.setState(types.AccountBanned)
+		a.emit(LoggedOut{Reason: "temporary ban", Permanent: false})
 		a.shutdownFromEvent()
+	case engine.QR:
+		for i, code := range ev.Codes {
+			a.emit(QRReceived{QR: types.PairQR{Code: code, Index: i, Count: len(ev.Codes)}})
+		}
+	case *engine.MessageEvent:
+		if ev != nil {
+			a.ingestMessage(ev.Message, ev.Edit)
+		}
+	case engine.UndecryptableMessage:
+		a.ingestUndecryptable(ev)
 	}
+}
+
+// ingestMessage persists a message before publishing it. An edit appends to the
+// edit trail and leaves the original row's identity intact.
+func (a *Account) ingestMessage(msg types.Message, edit bool) {
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if edit {
+		prev, err := a.app.store.AppendMessageEdit(ctx, accountJID, msg, store.DefaultEditHistory)
+		if err != nil {
+			a.app.opts.Logger.Error("ewap: save message edit", "error", err)
+			return
+		}
+		if prev == msg.Body {
+			// Duplicate delivery of the current body; nothing changed.
+			return
+		}
+		if stored, err := a.app.store.GetMessage(ctx, accountJID, msg.Chat, msg.ID); err == nil && stored != nil {
+			msg = *stored
+		} else {
+			msg.Edited = true
+			msg.EditedAt = msg.Timestamp
+		}
+		a.emit(MessageUpdated{Message: msg, PrevBody: prev})
+		return
+	}
+
+	if err := a.app.store.PutMessage(ctx, accountJID, msg); err != nil {
+		a.app.opts.Logger.Error("ewap: save message", "error", err)
+		return
+	}
+	if err := a.app.store.UpsertChatFromMessage(ctx, accountJID, msg); err != nil {
+		a.app.opts.Logger.Warn("ewap: update chat summary", "error", err)
+	}
+	a.emit(IncomingMessage{Message: msg})
+}
+
+func (a *Account) ingestUndecryptable(ev engine.UndecryptableMessage) {
+	body := "decryption failed"
+	if ev.IsUnavailable {
+		body = "message unavailable"
+	}
+	a.ingestMessage(types.Message{
+		ID:        ev.ID,
+		Chat:      ev.Chat,
+		Sender:    ev.Sender,
+		Outgoing:  ev.IsFromMe,
+		Timestamp: ev.Timestamp,
+		Type:      types.MessageUnknown,
+		Body:      body,
+		Status:    types.StatusSent,
+	}, false)
 }
 
 func (a *Account) shutdownFromEvent() {
