@@ -3,6 +3,8 @@ package ewap
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,6 +68,25 @@ func waitState(t *testing.T, acc *Account, want types.AccountState) {
 	}
 	if got != want {
 		t.Fatalf("state = %v, want %v", got, want)
+	}
+}
+
+// waitEvent drains sub until match returns true.
+func waitEvent(t *testing.T, sub *Subscription, match func(Event) bool) Event {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sub.C:
+			if !ok {
+				t.Fatal("subscription closed while waiting for event")
+			}
+			if match(ev) {
+				return ev
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for event")
+		}
 	}
 }
 
@@ -135,13 +156,25 @@ func TestDisconnectReconnectsWithBackoff(t *testing.T) {
 	}))
 	conn := useFake(t, app)
 	acc := seedPaired(t, app, "201111111111", "work")
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
 
 	if err := acc.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	conn.Emit(engine.Disconnected{})
-	if got := acc.State(); got != types.AccountBackoff {
-		t.Fatalf("state after disconnect = %v, want backoff", got)
+
+	sawBackoff := false
+	deadline := time.After(2 * time.Second)
+	for !sawBackoff {
+		select {
+		case ev := <-sub.C:
+			if change, ok := ev.(StateChanged); ok && change.To == types.AccountBackoff {
+				sawBackoff = true
+			}
+		case <-deadline:
+			t.Fatal("never observed backoff state")
+		}
 	}
 	waitState(t, acc, types.AccountConnected)
 	if n := conn.CallCount("Connect"); n != 2 {
@@ -223,6 +256,8 @@ func TestPairPhonePersistsAccountOnSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAccount: %v", err)
 	}
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
 	code, expires, err := acc.PairPhone(ctx, "+201234567890")
 	if err != nil {
 		t.Fatalf("PairPhone: %v", err)
@@ -237,6 +272,10 @@ func TestPairPhonePersistsAccountOnSuccess(t *testing.T) {
 	conn.Emit(engine.PairSuccess{
 		ID:       waTypes.NewADJID("201234567890", 0, 1),
 		Platform: "Android",
+	})
+	waitEvent(t, sub, func(ev Event) bool {
+		_, ok := ev.(PairSuccess)
+		return ok
 	})
 
 	me := acc.Me()
@@ -391,5 +430,302 @@ func TestFatalEventsHaltTheAccount(t *testing.T) {
 				t.Fatalf("Start after fatal event = %v, want terminal error", err)
 			}
 		})
+	}
+}
+
+func msgEvent(id, body string, sender types.JID, edit bool) *engine.MessageEvent {
+	return &engine.MessageEvent{
+		Message: types.Message{
+			ID:        types.MessageID(id),
+			Chat:      testChat(),
+			Sender:    sender,
+			Outgoing:  false,
+			Timestamp: time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC),
+			Type:      types.MessageText,
+			Body:      body,
+			Status:    types.StatusSent,
+		},
+		Edit: edit,
+	}
+}
+
+func testChat() types.JID {
+	return waTypes.NewJID("201111111111", waTypes.DefaultUserServer)
+}
+
+func testSender(n int) types.JID {
+	return waTypes.NewJID(fmt.Sprintf("2022222222%02d", n), waTypes.DefaultUserServer)
+}
+
+func TestIncomingMessagePersistedAndPublished(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	sender := testSender(1)
+	conn.Emit(msgEvent("MSG-1", "hello", sender, false))
+
+	got := waitEvent(t, sub, func(ev Event) bool {
+		im, ok := ev.(IncomingMessage)
+		return ok && im.Message.ID == "MSG-1"
+	})
+	im := got.(IncomingMessage)
+	if im.Message.Body != "hello" {
+		t.Fatalf("body = %q, want hello", im.Message.Body)
+	}
+	if im.Message.Sender != sender {
+		t.Fatalf("sender = %v", im.Message.Sender)
+	}
+	if !im.Message.Timestamp.Equal(time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)) {
+		t.Fatalf("timestamp = %v", im.Message.Timestamp)
+	}
+
+	// Exactly one: nothing more should arrive shortly.
+	select {
+	case ev, ok := <-sub.C:
+		if !ok {
+			t.Fatal("subscription closed")
+		}
+		if _, ok := ev.(IncomingMessage); ok {
+			t.Fatal("received a second IncomingMessage")
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Persisted.
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), testChat(), "MSG-1")
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("message was not persisted")
+	}
+	if stored.Body != "hello" {
+		t.Fatalf("stored body = %q", stored.Body)
+	}
+}
+
+func TestMessageEditsOrdered(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	sender := testSender(1)
+	chat := testChat()
+
+	// Original.
+	conn.Emit(msgEvent("MSG-1", "v0", sender, false))
+	if got := waitEvent(t, sub, func(ev Event) bool {
+		_, ok := ev.(IncomingMessage)
+		return ok
+	}); got == nil {
+		t.Fatal("never got IncomingMessage")
+	}
+
+	// Edit 1 -> v1.
+	conn.Emit(msgEvent("MSG-1", "v1", sender, true))
+	u1 := waitEvent(t, sub, func(ev Event) bool {
+		u, ok := ev.(MessageUpdated)
+		return ok && u.Message.ID == "MSG-1" && u.PrevBody == "v0"
+	})
+	if u1 == nil {
+		t.Fatal("never got first MessageUpdated")
+	}
+
+	// Edit 2 -> v2.
+	conn.Emit(msgEvent("MSG-1", "v2", sender, true))
+	u2 := waitEvent(t, sub, func(ev Event) bool {
+		u, ok := ev.(MessageUpdated)
+		return ok && u.Message.ID == "MSG-1" && u.PrevBody == "v1"
+	})
+	if u2 == nil {
+		t.Fatal("never got second MessageUpdated")
+	}
+
+	// Current body should be v2.
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), chat, "MSG-1")
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil || stored.Body != "v2" {
+		t.Fatalf("stored body = %q, want v2", stored.Body)
+	}
+	if !stored.Edited || stored.EditCount != 2 {
+		t.Fatalf("edited=%v edit_count=%d", stored.Edited, stored.EditCount)
+	}
+
+	// Edit trail ordered oldest first: v1, v2.
+	edits, err := app.Store().MessageEdits(ctx, acc.JID().String(), chat, "MSG-1")
+	if err != nil {
+		t.Fatalf("MessageEdits: %v", err)
+	}
+	if len(edits) != 2 {
+		t.Fatalf("edits = %d, want 2", len(edits))
+	}
+	if edits[0].Body != "v1" || edits[1].Body != "v2" {
+		t.Fatalf("edit bodies = %q, %q", edits[0].Body, edits[1].Body)
+	}
+	if edits[0].Seq != 1 || edits[1].Seq != 2 {
+		t.Fatalf("seq = %d, %d", edits[0].Seq, edits[1].Seq)
+	}
+}
+
+func TestPerSenderOrderPreserved(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	const total = 10000
+	const senders = 5
+
+	sub := acc.Subscribe(DropOldest(1024))
+	defer sub.Close()
+
+	for i := 0; i < total; i++ {
+		conn.Emit(msgEvent(fmt.Sprintf("MSG-%d", i), fmt.Sprintf("body %d", i), testSender(i%senders), false))
+	}
+
+	lastSeq := make(map[string]int)
+	got := 0
+	deadline := time.After(15 * time.Second)
+	for got < total {
+		select {
+		case ev, ok := <-sub.C:
+			if !ok {
+				t.Fatal("subscription closed")
+			}
+			im, ok := ev.(IncomingMessage)
+			if !ok {
+				continue
+			}
+			got++
+			seq := 0
+			if _, err := fmt.Sscanf(string(im.Message.ID), "MSG-%d", &seq); err != nil {
+				t.Fatalf("bad id %q", im.Message.ID)
+			}
+			key := im.Message.Sender.String()
+			if last, seen := lastSeq[key]; seen && seq <= last {
+				t.Fatalf("sender %s out of order: %d after %d", key, seq, last)
+			}
+			lastSeq[key] = seq
+		case <-deadline:
+			t.Fatalf("only received %d/%d messages", got, total)
+		}
+	}
+}
+
+func TestSlowSubscriberDropsOldest(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	// A slow subscriber that never reads: the buffer fills and DropOldest
+	// discards the oldest events while the dispatch goroutine keeps going.
+	sub := acc.Subscribe(DropOldest(8))
+	defer sub.Close()
+
+	var mu sync.Mutex
+	var processed int
+	acc.On(func(ev Event) {
+		if _, ok := ev.(IncomingMessage); ok {
+			mu.Lock()
+			processed++
+			mu.Unlock()
+		}
+	})
+
+	sender := testSender(1)
+	for i := 0; i < 50; i++ {
+		conn.Emit(msgEvent(fmt.Sprintf("MSG-%d", i), fmt.Sprintf("body %d", i), sender, false))
+	}
+
+	// Wait for all 50 to be processed (the On handler observes every one).
+	deadline := time.After(5 * time.Second)
+	for {
+		mu.Lock()
+		n := processed
+		mu.Unlock()
+		if n >= 50 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("only processed %d/50 messages", n)
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	if got := sub.Dropped(); got == 0 {
+		t.Fatalf("dropped = %d, want > 0 (slow subscriber should drop oldest)", got)
+	}
+}
+
+func TestBlockOnFullBlocks(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(BlockOnFull(), Buffer(2))
+	defer sub.Close()
+
+	sender := testSender(1)
+
+	// Emit three messages with a two-slot buffer. BlockOnFull applies
+	// backpressure instead of dropping: the dispatch goroutine blocks when the
+	// buffer is full and resumes once a slot frees. No message may be lost and
+	// order must be preserved.
+	for i := 1; i <= 3; i++ {
+		conn.Emit(msgEvent(fmt.Sprintf("MSG-%d", i), fmt.Sprintf("body %d", i), sender, false))
+	}
+
+	want := []string{"MSG-1", "MSG-2", "MSG-3"}
+	for _, id := range want {
+		ev := waitEvent(t, sub, func(ev Event) bool {
+			im, ok := ev.(IncomingMessage)
+			return ok && im.Message.ID == types.MessageID(id)
+		})
+		if ev == nil {
+			t.Fatalf("never delivered %s", id)
+		}
+	}
+
+	if got := sub.Dropped(); got != 0 {
+		t.Fatalf("dropped = %d, want 0 (BlockOnFull must not drop)", got)
 	}
 }
