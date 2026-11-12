@@ -359,7 +359,248 @@ func (a *Account) persistOutgoing(msg types.Message) error {
 	return nil
 }
 
-// mediaTypeFromMime maps a MIME type to a whatsmeow MediaType.
+// Chats returns the account's chats, ordered by last interaction (newest first).
+func (a *Account) Chats(ctx context.Context, opts types.ListOptions) ([]types.Chat, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return nil, ErrNotPaired
+	}
+
+	records, err := a.app.store.ListChats(ctx, accountJID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]types.Chat, 0, len(records))
+	for _, rec := range records {
+		if opts.UnreadOnly && rec.Unread == 0 {
+			continue
+		}
+		chat := types.Chat{
+			JID:             rec.JID,
+			Name:            rec.Name,
+			Type:            rec.Type,
+			ParticipantCnt:  rec.ParticipantCnt,
+			Unread:          rec.Unread,
+			Pinned:          rec.Pinned,
+			Muted:           rec.Muted,
+			Archived:        rec.Archived,
+			LastInteraction: rec.LastInteraction,
+			AvatarURL:       rec.AvatarURL,
+		}
+		if rec.LastMessageID != "" {
+			if msg, err := a.app.store.GetMessage(ctx, accountJID, rec.JID, rec.LastMessageID); err == nil && msg != nil {
+				chat.LastMessage = msg
+			}
+		}
+		out = append(out, chat)
+	}
+
+	// Apply limit/offset.
+	if opts.Offset > 0 && opts.Offset < len(out) {
+		out = out[opts.Offset:]
+	} else if opts.Offset >= len(out) {
+		out = nil
+	}
+	if opts.Limit > 0 && len(out) > opts.Limit {
+		out = out[:opts.Limit]
+	}
+	return out, nil
+}
+
+// Chat returns a stored chat for the account, or (nil, nil) when absent.
+func (a *Account) Chat(ctx context.Context, jid types.JID) (*types.Chat, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return nil, ErrNotPaired
+	}
+	if jid.IsEmpty() {
+		return nil, ErrInvalidJID
+	}
+
+	rec, err := a.app.store.GetChat(ctx, accountJID, jid)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, nil
+	}
+
+	chat := &types.Chat{
+		JID:             rec.JID,
+		Name:            rec.Name,
+		Type:            rec.Type,
+		ParticipantCnt:  rec.ParticipantCnt,
+		Unread:          rec.Unread,
+		Pinned:          rec.Pinned,
+		Muted:           rec.Muted,
+		Archived:        rec.Archived,
+		LastInteraction: rec.LastInteraction,
+		AvatarURL:       rec.AvatarURL,
+	}
+	if rec.LastMessageID != "" {
+		if msg, err := a.app.store.GetMessage(ctx, accountJID, jid, rec.LastMessageID); err == nil && msg != nil {
+			chat.LastMessage = msg
+		}
+	}
+	return chat, nil
+}
+
+// Messages returns messages for a chat, newest first, with paging.
+func (a *Account) Messages(ctx context.Context, chat types.JID, page types.Page) ([]types.Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return nil, ErrNotPaired
+	}
+	if chat.IsEmpty() {
+		return nil, ErrInvalidJID
+	}
+	return a.app.store.ListMessages(ctx, accountJID, chat, page)
+}
+
+// Message returns a stored message, or (nil, nil) when absent.
+func (a *Account) Message(ctx context.Context, chat types.JID, id types.MessageID) (*types.Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return nil, ErrNotPaired
+	}
+	if chat.IsEmpty() || id == "" {
+		return nil, ErrInvalidJID
+	}
+	return a.app.store.GetMessage(ctx, accountJID, chat, id)
+}
+
+// Contacts returns the account's contacts, ordered by name.
+func (a *Account) Contacts(ctx context.Context, opts types.ListOptions) ([]types.Contact, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return nil, ErrNotPaired
+	}
+
+	records, err := a.app.store.ListContacts(ctx, accountJID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]types.Contact, 0, len(records))
+	for _, rec := range records {
+		out = append(out, types.Contact{
+			JID:       rec.JID,
+			Name:      rec.Name,
+			PushName:  rec.PushName,
+			About:     rec.About,
+			AvatarURL: rec.AvatarURL,
+			Online:    rec.Online,
+			LastSeen:  rec.LastSeen,
+			Blocked:   rec.Blocked,
+		})
+	}
+
+	// Apply limit/offset.
+	if opts.Offset > 0 && opts.Offset < len(out) {
+		out = out[opts.Offset:]
+	} else if opts.Offset >= len(out) {
+		out = nil
+	}
+	if opts.Limit > 0 && len(out) > opts.Limit {
+		out = out[:opts.Limit]
+	}
+	return out, nil
+}
+
+// Contact returns a stored contact for the account, or (nil, nil) when absent.
+func (a *Account) Contact(ctx context.Context, jid types.JID) (*types.Contact, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.app.checkOpen(); err != nil {
+		return nil, err
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return nil, ErrNotPaired
+	}
+	if jid.IsEmpty() {
+		return nil, ErrInvalidJID
+	}
+
+	rec, err := a.app.store.GetContact(ctx, accountJID, jid)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, nil
+	}
+	return &types.Contact{
+		JID:       rec.JID,
+		Name:      rec.Name,
+		PushName:  rec.PushName,
+		About:     rec.About,
+		AvatarURL: rec.AvatarURL,
+		Online:    rec.Online,
+		LastSeen:  rec.LastSeen,
+		Blocked:   rec.Blocked,
+	}, nil
+}
+
+// ResolveName returns the best-known display name for a JID: contact name,
+// push name, or the phone number for user JIDs.
+func (a *Account) ResolveName(ctx context.Context, jid types.JID) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if jid.IsEmpty() {
+		return ""
+	}
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return types.Phone(jid)
+	}
+	// Try the contact store first.
+	if rec, err := a.app.store.GetContact(ctx, accountJID, jid); err == nil && rec != nil {
+		if rec.Name != "" {
+			return rec.Name
+		}
+		if rec.PushName != "" {
+			return rec.PushName
+		}
+	}
+	// Fall back to the phone number for user JIDs.
+	if jid.Server == waTypes.DefaultUserServer {
+		return types.Phone(jid)
+	}
+	return jid.String()
+}
 func mediaTypeFromMime(mime string) whatsmeow.MediaType {
 	switch mime {
 	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif":
@@ -1261,6 +1502,8 @@ func (a *Account) processEvent(raw any) {
 		a.ingestUndecryptable(ev)
 	case engine.Receipt:
 		a.ingestReceipt(ev)
+	case engine.HistorySync:
+		a.ingestHistorySync(ev)
 	}
 }
 
@@ -1297,6 +1540,32 @@ func (a *Account) ingestReceipt(ev engine.Receipt) {
 		Status:     status,
 		At:         ev.At,
 	})
+}
+
+// ingestHistorySync folds a history-sync batch into local storage. Every
+// message in every conversation is parsed through the engine (which wraps
+// whatsmeow) and persisted, then a HistorySyncProgress event is emitted as the
+// fold advances and HistorySyncDone closes the batch.
+func (a *Account) ingestHistorySync(ev engine.HistorySync) {
+	conn := a.connSnapshot()
+	if conn == nil {
+		return
+	}
+	var total int
+	for _, conv := range ev.Conversations {
+		total += len(conv.Messages)
+	}
+	synced := 0
+	for _, conv := range ev.Conversations {
+		for _, hm := range conv.Messages {
+			synced++
+			if mev, err := conn.ParseWebMessage(conv.JID, hm.WebMsg); err == nil && mev != nil && !mev.Message.Outgoing {
+				a.ingestMessage(mev.Message, mev.Edit)
+			}
+			a.emit(HistorySyncProgress{Total: total, Synced: synced})
+		}
+	}
+	a.emit(HistorySyncDone{Count: synced})
 }
 
 // ingestMessage persists a message before publishing it. An edit appends to the
