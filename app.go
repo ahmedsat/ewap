@@ -133,11 +133,12 @@ func (a *App) NewAccount(ctx context.Context, opts AccountOptions) (*Account, er
 			Label:     opts.Label,
 			CreatedAt: time.Now(),
 		},
-		state:   types.AccountWaitingForPair,
-		stateCh: make(chan struct{}),
-		workers: newWorkerSet(),
-		bus:     newEventBus(a.opts.Logger),
-		stopCh:  make(chan struct{}),
+		state:      types.AccountWaitingForPair,
+		stateCh:    make(chan struct{}),
+		workers:    newWorkerSet(),
+		bus:        newEventBus(a.opts.Logger),
+		stopCh:     make(chan struct{}),
+		groupCache: map[types.JID][]types.GroupParticipant{},
 	}
 	a.track(acc)
 	return acc, nil
@@ -186,13 +187,14 @@ func (a *App) handleFor(rec store.AccountRecord) *Account {
 		return acc
 	}
 	acc := &Account{
-		app:     a,
-		meta:    rec,
-		state:   types.AccountStopped,
-		stateCh: make(chan struct{}),
-		workers: newWorkerSet(),
-		bus:     newEventBus(a.opts.Logger),
-		stopCh:  make(chan struct{}),
+		app:        a,
+		meta:       rec,
+		state:      types.AccountStopped,
+		stateCh:    make(chan struct{}),
+		workers:    newWorkerSet(),
+		bus:        newEventBus(a.opts.Logger),
+		stopCh:     make(chan struct{}),
+		groupCache: map[types.JID][]types.GroupParticipant{},
 	}
 	a.accounts[rec.JID] = acc
 	a.live[acc] = struct{}{}

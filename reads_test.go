@@ -292,3 +292,301 @@ func TestResolveNameFromContact(t *testing.T) {
 		t.Fatalf("ResolveName = %q, want %q", got, "Alice")
 	}
 }
+
+func TestGroupInfoEventFansOutJoin(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	member := waTypes.NewJID("202222222200", waTypes.DefaultUserServer)
+	conn.Emit(engine.GroupInfo{JID: group, Join: []waTypes.JID{member}, Timestamp: time.Now()})
+
+	got := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupJoin && gc.Group == group && len(gc.Participants) == 1 && gc.Participants[0] == member
+	})
+	gc := got.(GroupChanged)
+	if gc.Group != group || gc.Kind != GroupJoin {
+		t.Fatalf("GroupChanged = %+v", gc)
+	}
+}
+
+func TestGroupInfoEventFansOutMembershipChanges(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	leavee := waTypes.NewJID("222222222200", waTypes.DefaultUserServer)
+	promotee := waTypes.NewJID("232222222200", waTypes.DefaultUserServer)
+
+	conn.Emit(engine.GroupInfo{JID: group, Leave: []waTypes.JID{leavee}})
+	leaveEv := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupLeave && gc.Group == group
+	})
+	if leaveEv.(GroupChanged).Kind != GroupLeave {
+		t.Fatalf("expected GroupLeave, got %v", leaveEv)
+	}
+
+	conn.Emit(engine.GroupInfo{JID: group, Promote: []waTypes.JID{promotee}})
+	promoteEv := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupPromote && gc.Group == group
+	})
+	if promoteEv.(GroupChanged).Kind != GroupPromote {
+		t.Fatalf("expected GroupPromote, got %v", promoteEv)
+	}
+}
+
+func TestGroupInfoEventFansOutSubjectTopicSettings(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	subject := "project-x"
+	topic := "release train"
+
+	conn.Emit(engine.GroupInfo{JID: group, Subject: &subject, Timestamp: time.Now()})
+	subjectEv := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupSubject && gc.Group == group
+	})
+	if got := subjectEv.(GroupChanged).Subject; got != subject {
+		t.Fatalf("subject = %q, want %q", got, subject)
+	}
+
+	conn.Emit(engine.GroupInfo{JID: group, Topic: &topic, Timestamp: time.Now()})
+	topicEv := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupTopic && gc.Group == group
+	})
+	if got := topicEv.(GroupChanged).Topic; got != topic {
+		t.Fatalf("topic = %q, want %q", got, topic)
+	}
+
+	// Admin-only-messaging toggled off: a settings change whose new value is
+	// false must still fan out.
+	conn.Emit(engine.GroupInfo{JID: group, Announce: engine.Ptr(false), Timestamp: time.Now()})
+	settingsEv := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupSettings && gc.Group == group
+	})
+	if got := settingsEv.(GroupChanged).Announce; got == nil || *got != false {
+		t.Fatalf("announce = %v, want pointer to false", got)
+	}
+
+	conn.Emit(engine.GroupInfo{JID: group, Locked: engine.Ptr(true), Timestamp: time.Now()})
+	lockedEv := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupSettings && gc.Group == group
+	})
+	if got := lockedEv.(GroupChanged).Locked; got == nil || *got != true {
+		t.Fatalf("locked = %v, want pointer to true", got)
+	}
+}
+
+func TestJoinedGroupEmitsGroupJoin(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	conn.Emit(engine.JoinedGroup{GroupInfo: engine.GroupInfo{JID: group}, Reason: "invite", Type: "new"})
+
+	got := waitEvent(t, sub, func(ev Event) bool {
+		gc, ok := ev.(GroupChanged)
+		return ok && gc.Kind == GroupJoin && gc.Group == group
+	})
+	if got.(GroupChanged).Kind != GroupJoin {
+		t.Fatalf("expected GroupJoin, got %v", got)
+	}
+}
+
+func TestGroupOpsHitEngine(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	member := waTypes.NewJID("202222222200", waTypes.DefaultUserServer)
+
+	if _, err := acc.CreateGroup(ctx, "new group", []types.JID{member}); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	if n := conn.CallCount("CreateGroup"); n != 1 {
+		t.Fatalf("CreateGroup calls = %d, want 1", n)
+	}
+	if _, err := acc.JoinGroup(ctx, "CODE"); err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+	if n := conn.CallCount("JoinGroup"); n != 1 {
+		t.Fatalf("JoinGroup calls = %d, want 1", n)
+	}
+	if err := acc.LeaveGroup(ctx, group); err != nil {
+		t.Fatalf("LeaveGroup: %v", err)
+	}
+	if n := conn.CallCount("LeaveGroup"); n != 1 {
+		t.Fatalf("LeaveGroup calls = %d, want 1", n)
+	}
+	if err := acc.SetGroupSubject(ctx, group, "new subject"); err != nil {
+		t.Fatalf("SetGroupSubject: %v", err)
+	}
+	if n := conn.CallCount("SetGroupSubject"); n != 1 {
+		t.Fatalf("SetGroupSubject calls = %d, want 1", n)
+	}
+	if err := acc.SetGroupPhoto(ctx, group, []byte("png")); err != nil {
+		t.Fatalf("SetGroupPhoto: %v", err)
+	}
+	if n := conn.CallCount("SetGroupPhoto"); n != 1 {
+		t.Fatalf("SetGroupPhoto calls = %d, want 1", n)
+	}
+	if err := acc.AddParticipants(ctx, group, []types.JID{member}); err != nil {
+		t.Fatalf("AddParticipants: %v", err)
+	}
+	if n := conn.CallCount("AddParticipants"); n != 1 {
+		t.Fatalf("AddParticipants calls = %d, want 1", n)
+	}
+	if err := acc.RemoveParticipants(ctx, group, []types.JID{member}); err != nil {
+		t.Fatalf("RemoveParticipants: %v", err)
+	}
+	if n := conn.CallCount("RemoveParticipants"); n != 1 {
+		t.Fatalf("RemoveParticipants calls = %d, want 1", n)
+	}
+	if err := acc.Promote(ctx, group, []types.JID{member}); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if n := conn.CallCount("Promote"); n != 1 {
+		t.Fatalf("Promote calls = %d, want 1", n)
+	}
+	if err := acc.Demote(ctx, group, []types.JID{member}); err != nil {
+		t.Fatalf("Demote: %v", err)
+	}
+	if n := conn.CallCount("Demote"); n != 1 {
+		t.Fatalf("Demote calls = %d, want 1", n)
+	}
+	if _, err := acc.GroupInviteLink(ctx, group); err != nil {
+		t.Fatalf("GroupInviteLink: %v", err)
+	}
+	if n := conn.CallCount("GroupInviteLink"); n != 1 {
+		t.Fatalf("GroupInviteLink calls = %d, want 1", n)
+	}
+}
+
+func TestTypingAndPresenceMapFromEngineEvents(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	member := waTypes.NewJID("202222222200", waTypes.DefaultUserServer)
+
+	conn.Emit(engine.ChatPresence{Chat: group, Sender: member, State: waTypes.ChatPresenceComposing})
+	tp := waitEvent(t, sub, func(ev Event) bool {
+		t, ok := ev.(Typing)
+		return ok && t.Typing
+	})
+	if tp.(Typing).Typing != true {
+		t.Fatalf("Typing = %+v, want composing", tp)
+	}
+
+	conn.Emit(engine.Presence{From: member, Unavailable: false, LastSeen: time.Now()})
+	pp := waitEvent(t, sub, func(ev Event) bool {
+		p, ok := ev.(PresenceChanged)
+		return ok && p.User == member && p.Online
+	})
+	if pp.(PresenceChanged).Online != true {
+		t.Fatalf("PresenceChanged = %+v, want online", pp)
+	}
+}
+
+func TestMentionEveryoneExpandsFromRoster(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	member := waTypes.NewJID("202222222200", waTypes.DefaultUserServer)
+	conn.GetGroupInfoResult = &engine.GroupInfo{JID: group, Subject: engine.Ptr("team"), Participants: []*engine.GroupParticipant{{JID: member}}}
+
+	info, err := acc.GroupInfo(ctx, group)
+	if err != nil {
+		t.Fatalf("GroupInfo: %v", err)
+	}
+	if info == nil || info.Subject != "team" {
+		t.Fatalf("GroupInfo = %+v", info)
+	}
+	if len(info.Participants) != 1 || info.Participants[0].JID != member {
+		t.Fatalf("GroupInfo participants = %+v", info.Participants)
+	}
+
+	spec := types.SendSpec{MentionEveryone: true}
+	mentions := acc.resolveMentions(ctx, group, spec)
+	if len(mentions) != 1 || mentions[0] != member {
+		t.Fatalf("mentions = %v, want [%v]", mentions, member)
+	}
+
+	explicit := types.SendSpec{Mentions: []types.JID{member}}
+	if got := acc.resolveMentions(ctx, group, explicit); len(got) != 1 || got[0] != member {
+		t.Fatalf("explicit mentions = %v", got)
+	}
+}

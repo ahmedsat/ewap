@@ -47,6 +47,10 @@ type Account struct {
 	attempts        int
 	reconnectActive bool
 
+	// groupCache mirrors group rosters from GroupInfo events and queries for
+	// mention expansion. Guarded by mu.
+	groupCache map[types.JID][]types.GroupParticipant
+
 	// stateCh is closed and replaced on every state change, waking waiters.
 	stateCh chan struct{}
 }
@@ -153,8 +157,9 @@ func (a *Account) SendText(ctx context.Context, chat types.JID, text string, opt
 		}
 		quote = &engine.MessageRef{Chat: chat, Sender: orig.Sender, ID: *spec.ReplyTo}
 	}
+	mentions := a.resolveMentions(ctx, chat, spec)
 
-	id, err := conn.SendText(runCtx, chat, text, quote, spec.Mentions)
+	id, err := conn.SendText(runCtx, chat, text, quote, mentions)
 	if err != nil {
 		return "", fmt.Errorf("ewap: send text: %w", err)
 	}
@@ -197,10 +202,11 @@ func (a *Account) Send(ctx context.Context, chat types.JID, msg types.OutgoingMe
 		}
 		quote = &engine.MessageRef{Chat: chat, Sender: orig.Sender, ID: *spec.ReplyTo}
 	}
+	mentions := a.resolveMentions(ctx, chat, spec)
 
 	switch msg.Type {
 	case types.MessageText:
-		id, err := conn.SendText(runCtx, chat, msg.Body, quote, spec.Mentions)
+		id, err := conn.SendText(runCtx, chat, msg.Body, quote, mentions)
 		if err != nil {
 			return "", fmt.Errorf("ewap: send text: %w", err)
 		}
@@ -601,6 +607,184 @@ func (a *Account) ResolveName(ctx context.Context, jid types.JID) string {
 	}
 	return jid.String()
 }
+
+// derefStr returns *p or "" when p is nil.
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// derefBoolPtr returns *p or false when p is nil.
+func derefBoolPtr(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
+}
+
+// cacheRoster stores a group's roster for later mention expansion and
+// returns the normalized roster. A nil roster means "no data", leaving any
+// previously cached value in place.
+func (a *Account) cacheRoster(group types.JID, parts []*engine.GroupParticipant) []types.GroupParticipant {
+	if len(parts) == 0 {
+		return nil
+	}
+	roster := make([]types.GroupParticipant, 0, len(parts))
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+		roster = append(roster, types.GroupParticipant{JID: p.JID, Admin: p.Admin, Owner: p.Owner})
+	}
+	a.mu.Lock()
+	a.groupCache[group] = roster
+	a.mu.Unlock()
+	return roster
+}
+
+// CreateGroup creates a new group with the given subject and participants and
+// returns the new group JID.
+func (a *Account) CreateGroup(ctx context.Context, subject string, participants []types.JID) (types.JID, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return types.EmptyJID, err
+	}
+	if subject == "" {
+		return types.EmptyJID, fmt.Errorf("ewap: group subject is required")
+	}
+	jid, err := conn.CreateGroup(runCtx, subject, participants)
+	if err != nil {
+		return types.EmptyJID, fmt.Errorf("ewap: create group: %w", err)
+	}
+	return jid, nil
+}
+
+// GroupInfo returns the current metadata and roster for a group.
+func (a *Account) GroupInfo(ctx context.Context, group types.JID) (*types.GroupInfo, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return nil, err
+	}
+	if group.IsEmpty() {
+		return nil, ErrInvalidJID
+	}
+	info, err := conn.GetGroupInfo(runCtx, group)
+	if err != nil {
+		return nil, fmt.Errorf("ewap: get group info: %w", err)
+	}
+	participants := a.cacheRoster(group, info.Participants)
+	return &types.GroupInfo{
+		JID:          info.JID,
+		Subject:      derefStr(info.Subject),
+		Topic:        derefStr(info.Topic),
+		Participants: participants,
+		VersionID:    info.VersionID,
+		Announce:     derefBoolPtr(info.Announce),
+		Locked:       derefBoolPtr(info.Locked),
+	}, nil
+}
+
+// JoinGroup joins a group through an invite code.
+func (a *Account) JoinGroup(ctx context.Context, code string) (types.JID, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return types.EmptyJID, err
+	}
+	jid, err := conn.JoinGroup(runCtx, code)
+	if err != nil {
+		return types.EmptyJID, fmt.Errorf("ewap: join group: %w", err)
+	}
+	return jid, nil
+}
+
+// LeaveGroup leaves a group.
+func (a *Account) LeaveGroup(ctx context.Context, group types.JID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.LeaveGroup(runCtx, group)
+}
+
+// SetGroupSubject sets the group subject (name).
+func (a *Account) SetGroupSubject(ctx context.Context, group types.JID, subject string) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.SetGroupSubject(runCtx, group, subject)
+}
+
+// SetGroupPhoto sets the group photo.
+func (a *Account) SetGroupPhoto(ctx context.Context, group types.JID, png []byte) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.SetGroupPhoto(runCtx, group, png)
+}
+
+// GroupInviteLink returns the group's invite link.
+func (a *Account) GroupInviteLink(ctx context.Context, group types.JID) (string, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return "", err
+	}
+	return conn.GroupInviteLink(runCtx, group)
+}
+
+// AddParticipants adds participants to a group.
+func (a *Account) AddParticipants(ctx context.Context, group types.JID, ids []types.JID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.AddParticipants(runCtx, group, ids)
+}
+
+// RemoveParticipants removes participants from a group.
+func (a *Account) RemoveParticipants(ctx context.Context, group types.JID, ids []types.JID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.RemoveParticipants(runCtx, group, ids)
+}
+
+// Promote promotes participants in a group.
+func (a *Account) Promote(ctx context.Context, group types.JID, ids []types.JID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.Promote(runCtx, group, ids)
+}
+
+// Demote demotes participants in a group.
+func (a *Account) Demote(ctx context.Context, group types.JID, ids []types.JID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	return conn.Demote(runCtx, group, ids)
+}
+
+// resolveMentions expands MentionEveryone from the cached group roster.
+func (a *Account) resolveMentions(ctx context.Context, chat types.JID, spec types.SendSpec) []types.JID {
+	if !spec.MentionEveryone {
+		return spec.Mentions
+	}
+	a.mu.Lock()
+	roster := a.groupCache[chat]
+	a.mu.Unlock()
+	mentions := make([]types.JID, 0, len(roster))
+	for _, p := range roster {
+		mentions = append(mentions, p.JID)
+	}
+	return mentions
+}
 func mediaTypeFromMime(mime string) whatsmeow.MediaType {
 	switch mime {
 	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif":
@@ -784,7 +968,7 @@ func (a *Account) SendMedia(ctx context.Context, chat types.JID, src types.Media
 		quote = &engine.MessageRef{Chat: chat, Sender: orig.Sender, ID: *spec.ReplyTo}
 	}
 
-	msg := buildMediaMessage(src, mediaType, resp, quote, spec.Mentions)
+	msg := buildMediaMessage(src, mediaType, resp, quote, a.resolveMentions(ctx, chat, spec))
 
 	id, err := conn.SendMedia(runCtx, chat, msg)
 	if err != nil {
@@ -1504,6 +1688,14 @@ func (a *Account) processEvent(raw any) {
 		a.ingestReceipt(ev)
 	case engine.HistorySync:
 		a.ingestHistorySync(ev)
+	case engine.GroupInfo:
+		a.ingestGroupInfo(ev)
+	case engine.JoinedGroup:
+		a.ingestJoinedGroup(ev)
+	case engine.ChatPresence:
+		a.ingestTyping(ev)
+	case engine.Presence:
+		a.ingestPresence(ev)
 	}
 }
 
@@ -1566,6 +1758,61 @@ func (a *Account) ingestHistorySync(ev engine.HistorySync) {
 		}
 	}
 	a.emit(HistorySyncDone{Count: synced})
+}
+
+// ingestGroupInfo fans a group metadata update out as GroupChanged events and
+// refreshes the cached roster used for mention expansion.
+func (a *Account) ingestGroupInfo(ev engine.GroupInfo) {
+	group := ev.JID
+	for _, jid := range ev.Join {
+		a.emit(GroupChanged{Group: group, Kind: GroupJoin, Participants: []types.JID{jid}, Sender: ev.Sender, At: ev.Timestamp})
+	}
+	for _, jid := range ev.Leave {
+		a.emit(GroupChanged{Group: group, Kind: GroupLeave, Participants: []types.JID{jid}, Sender: ev.Sender, At: ev.Timestamp})
+	}
+	for _, jid := range ev.Promote {
+		a.emit(GroupChanged{Group: group, Kind: GroupPromote, Participants: []types.JID{jid}, Sender: ev.Sender, At: ev.Timestamp})
+	}
+	for _, jid := range ev.Demote {
+		a.emit(GroupChanged{Group: group, Kind: GroupDemote, Participants: []types.JID{jid}, Sender: ev.Sender, At: ev.Timestamp})
+	}
+	if ev.Subject != nil {
+		a.emit(GroupChanged{Group: group, Kind: GroupSubject, Subject: *ev.Subject, Sender: ev.Sender, At: ev.Timestamp})
+	}
+	if ev.Topic != nil {
+		a.emit(GroupChanged{Group: group, Kind: GroupTopic, Topic: *ev.Topic, Sender: ev.Sender, At: ev.Timestamp})
+	}
+	if ev.Announce != nil || ev.Locked != nil {
+		a.emit(GroupChanged{Group: group, Kind: GroupSettings, Sender: ev.Sender, At: ev.Timestamp, Announce: ev.Announce, Locked: ev.Locked})
+	}
+	a.cacheRoster(group, ev.Participants)
+}
+
+// ingestJoinedGroup reports that this account joined a group and warms the
+// roster cache from the embedded group state.
+func (a *Account) ingestJoinedGroup(ev engine.JoinedGroup) {
+	a.emit(GroupChanged{Group: ev.JID, Kind: GroupJoin, Sender: ev.Sender, At: ev.Timestamp})
+	a.cacheRoster(ev.JID, ev.Participants)
+}
+
+// ingestTyping maps a whatsmeow chat-presence state to a Typing event.
+func (a *Account) ingestTyping(ev engine.ChatPresence) {
+	a.emit(Typing{Chat: ev.Chat, Sender: ev.Sender, Typing: ev.State == waTypes.ChatPresenceComposing})
+}
+
+// ingestPresence maps a whatsmeow presence snapshot to a PresenceChanged event
+// and updates the contact's online state.
+func (a *Account) ingestPresence(ev engine.Presence) {
+	a.emit(PresenceChanged{User: ev.From, Online: !ev.Unavailable, LastSeen: ev.LastSeen})
+	accountJID := a.JID().String()
+	if accountJID == "" || ev.From.IsEmpty() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.app.store.UpsertPresence(ctx, accountJID, ev.From, !ev.Unavailable, ev.LastSeen); err != nil {
+		a.app.opts.Logger.Warn("ewap: update contact presence", "error", err)
+	}
 }
 
 // ingestMessage persists a message before publishing it. An edit appends to the

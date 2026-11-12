@@ -489,7 +489,7 @@ type MessageRevoked    struct{ Chat types.JID; ID types.MessageID; Sender types.
 type Receipt           struct{ Chat, Sender types.JID; MessageIDs []types.MessageID; Status types.MessageStatus; At time.Time }
 type Typing            struct{ Chat, Sender types.JID; Typing bool }
 type PresenceChanged   struct{ User types.JID; Online bool; LastSeen time.Time }
-type GroupChanged      struct{ Group types.JID; Kind GroupChangeKind; Subject, Topic string; Participants []types.JID; Sender types.JID; At time.Time }
+type GroupChanged      struct{ Group types.JID; Kind GroupChangeKind; Subject, Topic string; Participants []types.JID; Sender types.JID; At time.Time; Announce, Locked *bool }
 type ContactChanged    struct{ User types.JID; PushName, About, AvatarID string; PictureRemoved bool; Blocked *bool }
 type MediaProgress     struct{ Direction, Kind string; Transfer, Total int64 }
 type HistorySyncProgress struct{ Total, Synced int }

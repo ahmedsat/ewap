@@ -110,7 +110,9 @@ const (
 	GroupPhoto
 )
 
-// GroupChanged reports one group change.
+// GroupChanged reports one group change. Subject, Topic, Announce and
+// Locked are set only on the matching Kind; Announce and Locked report the
+// new value.
 type GroupChanged struct {
 	Group        types.JID
 	Kind         GroupChangeKind
@@ -119,6 +121,8 @@ type GroupChanged struct {
 	Participants []types.JID
 	Sender       types.JID
 	At           time.Time
+	Announce     *bool
+	Locked       *bool
 }
 
 // ContactChanged reports a contact update.
