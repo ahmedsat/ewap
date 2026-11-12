@@ -123,3 +123,28 @@ func (s *SQLStore) GetContact(ctx context.Context, accountJID string, jid types.
 	rec.Blocked = blocked != 0
 	return &rec, nil
 }
+
+// UpsertPresence updates a contact's online flag and last-seen timestamp without
+// touching the display-name fields.
+func (s *SQLStore) UpsertPresence(ctx context.Context, accountJID string, jid types.JID, online bool, lastSeen time.Time) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if accountJID == "" {
+		return fmt.Errorf("ewap: account JID is required")
+	}
+	if jid.IsEmpty() {
+		return fmt.Errorf("ewap: contact JID is required")
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO ewap_contacts (account_jid, jid, online, last_seen)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT (account_jid, jid) DO UPDATE SET
+		 online = excluded.online, last_seen = excluded.last_seen`,
+		accountJID, jid.String(), boolInt(online), timeToMillis(lastSeen),
+	)
+	if err != nil {
+		return fmt.Errorf("ewap: upsert presence: %w", err)
+	}
+	return nil
+}
