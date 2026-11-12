@@ -10,6 +10,7 @@ import (
 	"github.com/ahmedsat/ewap/internal/engine"
 	"github.com/ahmedsat/ewap/store"
 	"github.com/ahmedsat/ewap/types"
+	waTypes "go.mau.fi/whatsmeow/types"
 )
 
 // Account is one WhatsApp session in an App. Handles are owned by the App and
@@ -111,6 +112,246 @@ func (a *Account) OnMessage(handler func(IncomingMessage)) func() {
 			handler(msg)
 		}
 	})
+}
+
+// requireConnected returns the live connection if the account is authenticated.
+func (a *Account) requireConnected() (engine.Conn, context.Context, error) {
+	a.mu.RLock()
+	conn, runCtx := a.conn, a.runCtx
+	state := a.state
+	a.mu.RUnlock()
+	if conn == nil || runCtx == nil || state != types.AccountConnected {
+		return nil, nil, ErrNotConnected
+	}
+	return conn, runCtx, nil
+}
+
+// SendText sends a text message to chat and persists it locally as sent.
+func (a *Account) SendText(ctx context.Context, chat types.JID, text string, opts ...types.SendOption) (types.MessageID, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return "", err
+	}
+	if chat.IsEmpty() {
+		return "", ErrInvalidJID
+	}
+
+	spec := types.ApplySendOptions(opts...)
+	var quote *engine.MessageRef
+	if spec.ReplyTo != nil {
+		orig, err := a.app.store.GetMessage(context.Background(), a.JID().String(), chat, *spec.ReplyTo)
+		if err != nil {
+			return "", fmt.Errorf("ewap: load replied message: %w", err)
+		}
+		if orig == nil {
+			return "", ErrChatNotFound
+		}
+		quote = &engine.MessageRef{Chat: chat, Sender: orig.Sender, ID: *spec.ReplyTo}
+	}
+
+	id, err := conn.SendText(runCtx, chat, text, quote, spec.Mentions)
+	if err != nil {
+		return "", fmt.Errorf("ewap: send text: %w", err)
+	}
+
+	msg := types.Message{
+		ID:        id,
+		Chat:      chat,
+		Sender:    a.JID(),
+		Outgoing:  true,
+		Timestamp: time.Now(),
+		Type:      types.MessageText,
+		Body:      text,
+		Status:    types.StatusSent,
+	}
+	if err := a.persistOutgoing(msg); err != nil {
+		return id, err
+	}
+	return id, nil
+}
+
+// Send sends an outgoing message to chat.
+func (a *Account) Send(ctx context.Context, chat types.JID, msg types.OutgoingMessage, opts ...types.SendOption) (types.MessageID, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return "", err
+	}
+	if chat.IsEmpty() {
+		return "", ErrInvalidJID
+	}
+
+	spec := types.ApplySendOptions(opts...)
+	var quote *engine.MessageRef
+	if spec.ReplyTo != nil {
+		orig, err := a.app.store.GetMessage(context.Background(), a.JID().String(), chat, *spec.ReplyTo)
+		if err != nil {
+			return "", fmt.Errorf("ewap: load replied message: %w", err)
+		}
+		if orig == nil {
+			return "", ErrChatNotFound
+		}
+		quote = &engine.MessageRef{Chat: chat, Sender: orig.Sender, ID: *spec.ReplyTo}
+	}
+
+	switch msg.Type {
+	case types.MessageText:
+		id, err := conn.SendText(runCtx, chat, msg.Body, quote, spec.Mentions)
+		if err != nil {
+			return "", fmt.Errorf("ewap: send text: %w", err)
+		}
+		out := types.Message{
+			ID:        id,
+			Chat:      chat,
+			Sender:    a.JID(),
+			Outgoing:  true,
+			Timestamp: time.Now(),
+			Type:      types.MessageText,
+			Body:      msg.Body,
+			Status:    types.StatusSent,
+		}
+		return id, a.persistOutgoing(out)
+	default:
+		return "", ErrUnsupported
+	}
+}
+
+// Reply sends text as a reply to the message id in chat.
+func (a *Account) Reply(ctx context.Context, chat types.JID, to types.MessageID, text string, opts ...types.SendOption) (types.MessageID, error) {
+	return a.SendText(ctx, chat, text, append(opts, types.ReplyingTo(to))...)
+}
+
+// SendReaction adds or removes a reaction to message id in chat.
+func (a *Account) SendReaction(ctx context.Context, chat types.JID, id types.MessageID, emoji string) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	if chat.IsEmpty() {
+		return ErrInvalidJID
+	}
+	if err := conn.SendReaction(runCtx, chat, a.JID(), id, emoji); err != nil {
+		return fmt.Errorf("ewap: send reaction: %w", err)
+	}
+	return nil
+}
+
+// EditText replaces the body of message id in chat.
+func (a *Account) EditText(ctx context.Context, chat types.JID, id types.MessageID, text string) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	if chat.IsEmpty() {
+		return ErrInvalidJID
+	}
+	if err := conn.EditText(runCtx, chat, id, text); err != nil {
+		return fmt.Errorf("ewap: edit text: %w", err)
+	}
+	return nil
+}
+
+// Revoke deletes message id for everyone in chat.
+func (a *Account) Revoke(ctx context.Context, chat types.JID, id types.MessageID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	if chat.IsEmpty() {
+		return ErrInvalidJID
+	}
+	if err := conn.Revoke(runCtx, chat, id); err != nil {
+		return fmt.Errorf("ewap: revoke: %w", err)
+	}
+	return nil
+}
+
+// MarkRead marks the given message IDs in chat as read. With no IDs it marks
+// the whole chat read.
+func (a *Account) MarkRead(ctx context.Context, chat types.JID, ids ...types.MessageID) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	if chat.IsEmpty() {
+		return ErrInvalidJID
+	}
+	if len(ids) == 0 {
+		ids, err = a.app.store.ListMessageIDs(context.Background(), a.JID().String(), chat)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+	}
+	now := time.Now()
+	if err := conn.MarkRead(runCtx, ids, now, chat, types.EmptyJID, waTypes.ReceiptTypeRead); err != nil {
+		return fmt.Errorf("ewap: mark read: %w", err)
+	}
+	// Update local statuses optimistically.
+	for _, id := range ids {
+		if err := a.app.store.UpdateMessageStatus(context.Background(), a.JID().String(), chat, id, types.StatusRead); err != nil {
+			a.app.opts.Logger.Warn("ewap: update message status", "error", err)
+		}
+	}
+	return nil
+}
+
+// MarkChatRead marks every message in chat as read.
+func (a *Account) MarkChatRead(ctx context.Context, chat types.JID) error {
+	return a.MarkRead(ctx, chat)
+}
+
+// SetTyping sends a typing indicator to chat.
+func (a *Account) SetTyping(ctx context.Context, chat types.JID, typing bool) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	if chat.IsEmpty() {
+		return ErrInvalidJID
+	}
+	state := types.ChatPresencePaused
+	if typing {
+		state = types.ChatPresenceComposing
+	}
+	if err := conn.SendChatPresence(runCtx, chat, waTypes.ChatPresence(state), ""); err != nil {
+		return fmt.Errorf("ewap: set typing: %w", err)
+	}
+	return nil
+}
+
+// SetOnline reports the account as online or offline.
+func (a *Account) SetOnline(ctx context.Context, online bool) error {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return err
+	}
+	state := types.PresenceUnavailable
+	if online {
+		state = types.PresenceAvailable
+	}
+	if err := conn.SendPresence(runCtx, waTypes.Presence(state)); err != nil {
+		return fmt.Errorf("ewap: set online: %w", err)
+	}
+	return nil
+}
+
+// persistOutgoing stores an outgoing message and updates the chat summary.
+func (a *Account) persistOutgoing(msg types.Message) error {
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return ErrNotPaired
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.app.store.PutMessage(ctx, accountJID, msg); err != nil {
+		return fmt.Errorf("ewap: persist outgoing: %w", err)
+	}
+	if err := a.app.store.UpsertChatFromMessage(ctx, accountJID, msg); err != nil {
+		a.app.opts.Logger.Warn("ewap: update chat summary", "error", err)
+	}
+	return nil
 }
 
 // Start connects a paired account and waits until it is authenticated. An
@@ -712,7 +953,44 @@ func (a *Account) processEvent(raw any) {
 		}
 	case engine.UndecryptableMessage:
 		a.ingestUndecryptable(ev)
+	case engine.Receipt:
+		a.ingestReceipt(ev)
 	}
+}
+
+func receiptStatus(rt waTypes.ReceiptType) types.MessageStatus {
+	switch rt {
+	case waTypes.ReceiptTypeDelivered:
+		return types.StatusDelivered
+	case waTypes.ReceiptTypeRead, waTypes.ReceiptTypeReadSelf:
+		return types.StatusRead
+	case waTypes.ReceiptTypePlayed:
+		return types.StatusPlayed
+	default:
+		return types.StatusSent
+	}
+}
+
+func (a *Account) ingestReceipt(ev engine.Receipt) {
+	accountJID := a.JID().String()
+	if accountJID == "" {
+		return
+	}
+	status := receiptStatus(ev.Type)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, id := range ev.IDs {
+		if err := a.app.store.UpdateMessageStatus(ctx, accountJID, ev.Chat, id, status); err != nil {
+			a.app.opts.Logger.Warn("ewap: update receipt status", "error", err)
+		}
+	}
+	a.emit(Receipt{
+		Chat:       ev.Chat,
+		Sender:     ev.Sender,
+		MessageIDs: ev.IDs,
+		Status:     status,
+		At:         ev.At,
+	})
 }
 
 // ingestMessage persists a message before publishing it. An edit appends to the
