@@ -292,6 +292,59 @@ func unmarshalJSON(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
+// ListMessageIDs returns the IDs of all messages in a chat, newest first.
+func (s *SQLStore) ListMessageIDs(ctx context.Context, accountJID string, chat types.JID) ([]types.MessageID, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM ewap_messages
+		  WHERE account_jid = ? AND chat_jid = ?
+		  ORDER BY ts DESC`,
+		accountJID, chat.String())
+	if err != nil {
+		return nil, fmt.Errorf("ewap: list message IDs: %w", err)
+	}
+
+	var out []types.MessageID
+	var scanErr error
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			scanErr = err
+			break
+		}
+		out = append(out, types.MessageID(id))
+	}
+	if scanErr == nil {
+		scanErr = rows.Err()
+	}
+	closeErr := rows.Close()
+	if scanErr != nil {
+		return nil, fmt.Errorf("ewap: iterate message IDs: %w", scanErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("ewap: close message ID rows: %w", closeErr)
+	}
+	return out, nil
+}
+
+// UpdateMessageStatus sets the delivery status of one stored message.
+func (s *SQLStore) UpdateMessageStatus(ctx context.Context, accountJID string, chat types.JID, id types.MessageID, status types.MessageStatus) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE ewap_messages SET status = ?
+		  WHERE account_jid = ? AND chat_jid = ? AND id = ?`,
+		int(status), accountJID, chat.String(), string(id),
+	)
+	if err != nil {
+		return fmt.Errorf("ewap: update message status: %w", err)
+	}
+	return nil
+}
+
 func jidStrings(jids []types.JID) []string {
 	if len(jids) == 0 {
 		return nil
