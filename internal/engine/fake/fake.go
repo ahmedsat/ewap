@@ -46,6 +46,12 @@ type Conn struct {
 	SendResp    waTypes.MessageID
 	MarkReadErr error
 
+	// Media behavior knobs.
+	UploadErr    error                    // if set, Upload returns this error
+	UploadResp   whatsmeow.UploadResponse // custom upload response
+	DownloadErr  error                    // if set, Download returns this error
+	DownloadData []byte                   // data returned by Download
+
 	connected bool
 	loggedIn  bool
 }
@@ -337,4 +343,61 @@ func (c *Conn) Revoke(ctx context.Context, chat waTypes.JID, id waTypes.MessageI
 	err := c.SendErr
 	c.mu.Unlock()
 	return err
+}
+
+// Upload records the call and returns the configured response.
+func (c *Conn) Upload(ctx context.Context, data []byte, mediaType whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	c.mu.Lock()
+	c.record("Upload")
+	err := c.UploadErr
+	resp := c.UploadResp
+	c.mu.Unlock()
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	if resp.URL != "" {
+		return resp, nil
+	}
+	return whatsmeow.UploadResponse{
+		URL:           "https://fake.whatsapp.net/upload",
+		DirectPath:    "fake-direct-path",
+		Handle:        "fake-handle",
+		ObjectID:      "fake-object-id",
+		MediaKey:      []byte("fake-media-key"),
+		FileEncSHA256: []byte("fake-file-enc-sha256"),
+		FileSHA256:    []byte("fake-file-sha256"),
+		FileLength:    uint64(len(data)),
+	}, nil
+}
+
+// Download records the call and returns the configured data.
+func (c *Conn) Download(ctx context.Context, directPath string, mediaKey, fileEncSHA256, fileSHA256 []byte, mediaType whatsmeow.MediaType) ([]byte, error) {
+	c.mu.Lock()
+	c.record("Download")
+	err := c.DownloadErr
+	data := c.DownloadData
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if data != nil {
+		return data, nil
+	}
+	return []byte("fake-media-bytes"), nil
+}
+
+// SendMedia records the call and returns the configured response.
+func (c *Conn) SendMedia(ctx context.Context, chat waTypes.JID, msg *waE2E.Message) (waTypes.MessageID, error) {
+	c.mu.Lock()
+	c.record("SendMedia")
+	err := c.SendErr
+	resp := c.SendResp
+	c.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if resp != "" {
+		return resp, nil
+	}
+	return waTypes.MessageID("fake-msg-id"), nil
 }

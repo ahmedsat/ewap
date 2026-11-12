@@ -131,8 +131,13 @@ type Conn interface {
 	BuildReaction(chat, sender waTypes.JID, id waTypes.MessageID, reaction string) *waE2E.Message
 	SendMessage(ctx context.Context, to waTypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (waTypes.MessageID, error)
 
+	// Media transfer
+	Upload(ctx context.Context, data []byte, mediaType whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
+	Download(ctx context.Context, directPath string, mediaKey, fileEncSHA256, fileSHA256 []byte, mediaType whatsmeow.MediaType) ([]byte, error)
+
 	// Send helpers that build whatsmeow protos internally.
 	SendText(ctx context.Context, chat waTypes.JID, text string, quote *MessageRef, mentions []waTypes.JID) (waTypes.MessageID, error)
+	SendMedia(ctx context.Context, chat waTypes.JID, msg *waE2E.Message) (waTypes.MessageID, error)
 	SendReaction(ctx context.Context, chat, sender waTypes.JID, id waTypes.MessageID, emoji string) error
 	EditText(ctx context.Context, chat waTypes.JID, id waTypes.MessageID, text string) error
 	Revoke(ctx context.Context, chat waTypes.JID, id waTypes.MessageID) error
@@ -234,6 +239,41 @@ func (c *realConn) Revoke(ctx context.Context, chat waTypes.JID, id waTypes.Mess
 	return err
 }
 
+func (c *realConn) Upload(ctx context.Context, data []byte, mediaType whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	return c.cli.Upload(ctx, data, mediaType)
+}
+
+func (c *realConn) Download(ctx context.Context, directPath string, mediaKey, fileEncSHA256, fileSHA256 []byte, mediaType whatsmeow.MediaType) ([]byte, error) {
+	return c.cli.DownloadMediaWithPath(ctx, directPath, fileEncSHA256, fileSHA256, mediaKey, mediaType, mediaTypeToMMSType(mediaType), false)
+}
+
+func (c *realConn) SendMedia(ctx context.Context, chat waTypes.JID, msg *waE2E.Message) (waTypes.MessageID, error) {
+	resp, err := c.cli.SendMessage(ctx, chat, msg)
+	if err != nil {
+		return "", err
+	}
+	return resp.ID, nil
+}
+
+// mediaTypeToMMSType maps a whatsmeow MediaType to its MMS type string. It
+// mirrors whatsmeow's internal map so the seam stays self-contained.
+func mediaTypeToMMSType(mediaType whatsmeow.MediaType) string {
+	switch mediaType {
+	case whatsmeow.MediaImage:
+		return "image"
+	case whatsmeow.MediaVideo:
+		return "video"
+	case whatsmeow.MediaAudio:
+		return "audio"
+	case whatsmeow.MediaDocument:
+		return "document"
+	case whatsmeow.MediaStickerPack:
+		return "sticker-pack"
+	default:
+		return ""
+	}
+}
+
 // buildTextMessage builds a text message, using ExtendedTextMessage with
 // ContextInfo when quoting or mentioning, otherwise Conversation.
 func buildTextMessage(text string, quote *MessageRef, mentions []waTypes.JID) *waE2E.Message {
@@ -241,7 +281,7 @@ func buildTextMessage(text string, quote *MessageRef, mentions []waTypes.JID) *w
 		return &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 				Text:        proto.String(text),
-				ContextInfo: buildContextInfo(quote, mentions),
+				ContextInfo: BuildContextInfo(quote, mentions),
 			},
 		}
 	}
@@ -282,8 +322,8 @@ func buildRevokeMessage(chat waTypes.JID, id waTypes.MessageID) *waE2E.Message {
 	}
 }
 
-// buildContextInfo turns ewap-level send options into a whatsmeow ContextInfo.
-func buildContextInfo(quote *MessageRef, mentions []waTypes.JID) *waE2E.ContextInfo {
+// BuildContextInfo turns ewap-level send options into a whatsmeow ContextInfo.
+func BuildContextInfo(quote *MessageRef, mentions []waTypes.JID) *waE2E.ContextInfo {
 	ctx := &waE2E.ContextInfo{}
 	if quote != nil {
 		ctx.StanzaID = proto.String(string(quote.ID))
