@@ -1,7 +1,10 @@
 package ewap
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -992,5 +995,208 @@ func TestSendRequiresConnection(t *testing.T) {
 		t.Fatalf("SetTyping before connect = %v, want ErrNotConnected", err)
 	}
 
+	_ = conn
+}
+
+func TestSendMediaUploadsOnceAndProgress(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	fixture := []byte("fake media content for testing")
+	conn.UploadResp.URL = "https://fake.whatsapp.net/upload"
+	conn.UploadResp.DirectPath = "fake-direct-path"
+	conn.UploadResp.MediaKey = []byte("fake-media-key")
+	conn.UploadResp.FileEncSHA256 = []byte("fake-file-enc-sha256")
+	conn.UploadResp.FileSHA256 = []byte("fake-file-sha256")
+	conn.UploadResp.FileLength = uint64(len(fixture))
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	id, err := acc.SendMedia(ctx, chat, types.Bytes("test.png", fixture))
+	if err != nil {
+		t.Fatalf("SendMedia: %v", err)
+	}
+	if id == "" {
+		t.Fatal("SendMedia returned empty ID")
+	}
+	if n := conn.CallCount("Upload"); n != 1 {
+		t.Fatalf("Upload calls = %d, want 1 (uploads once)", n)
+	}
+	if n := conn.CallCount("SendMedia"); n != 1 {
+		t.Fatalf("SendMedia calls = %d, want 1", n)
+	}
+
+	// Verify final MediaProgress has Transfer == Total.
+	var final MediaProgress
+	progressSeen := false
+	deadline := time.After(2 * time.Second)
+	for !progressSeen {
+		select {
+		case ev, ok := <-sub.C:
+			if !ok {
+				t.Fatal("subscription closed")
+			}
+			mp, ok := ev.(MediaProgress)
+			if !ok {
+				continue
+			}
+			if mp.Direction == "upload" && mp.Transfer == mp.Total && mp.Total == int64(len(fixture)) {
+				final = mp
+				progressSeen = true
+			}
+		case <-deadline:
+			t.Fatal("never saw final upload MediaProgress")
+		}
+	}
+	_ = final
+
+	// Persisted message has media metadata.
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), chat, id)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("sent media message was not persisted")
+	}
+	if stored.Media == nil {
+		t.Fatal("media not stored on message")
+	}
+	if stored.Media.DirectPath != "fake-direct-path" {
+		t.Fatalf("DirectPath = %q", stored.Media.DirectPath)
+	}
+}
+
+func TestDownloadMediaCacheHit(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	fixture := []byte("downloadable media fixture bytes")
+	conn.DownloadData = fixture
+
+	// Store an outgoing message with media metadata.
+	id := types.MessageID("MSG-MEDIA-1")
+	if err := app.Store().PutMessage(ctx, acc.JID().String(), types.Message{
+		ID:        id,
+		Chat:      chat,
+		Sender:    testSender(1),
+		Outgoing:  true,
+		Timestamp: time.Now(),
+		Type:      types.MessageImage,
+		Body:      "image",
+		Media: &types.Media{
+			Kind:          "image",
+			MimeType:      "image/png",
+			Size:          int64(len(fixture)),
+			DirectPath:    "fake-direct-path",
+			MediaKey:      []byte("fake-media-key"),
+			FileSHA256:    []byte("fake-file-sha256"),
+			FileEncSHA256: []byte("fake-file-enc-sha256"),
+		},
+		Status: types.StatusSent,
+	}); err != nil {
+		t.Fatalf("PutMessage: %v", err)
+	}
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	// First download hits the network.
+	data1, err := acc.DownloadMedia(ctx, chat, id)
+	if err != nil {
+		t.Fatalf("DownloadMedia (1st): %v", err)
+	}
+	if string(data1) != string(fixture) {
+		t.Fatalf("data1 = %q, want %q", data1, fixture)
+	}
+	if n := conn.CallCount("Download"); n != 1 {
+		t.Fatalf("Download calls after 1st = %d, want 1", n)
+	}
+
+	// Second download hits cache, no network call.
+	data2, err := acc.DownloadMedia(ctx, chat, id)
+	if err != nil {
+		t.Fatalf("DownloadMedia (2nd): %v", err)
+	}
+	if string(data2) != string(fixture) {
+		t.Fatalf("data2 = %q, want %q", data2, fixture)
+	}
+	if n := conn.CallCount("Download"); n != 1 {
+		t.Fatalf("Download calls after 2nd = %d, want 1 (cache hit)", n)
+	}
+
+	// Verify hash matches.
+	sum := sha256.Sum256(data2)
+	fixtureSum := sha256.Sum256(fixture)
+	if hex.EncodeToString(sum[:]) != hex.EncodeToString(fixtureSum[:]) {
+		t.Fatal("downloaded hash does not match fixture")
+	}
+}
+
+func TestCacheEvictionRespectsByteCap(t *testing.T) {
+	dir := t.TempDir()
+	cache, err := newMediaCache(dir, 100) // 100 byte cap
+	if err != nil {
+		t.Fatalf("newMediaCache: %v", err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+
+	// Put three 40-byte entries (total 120 > 100 cap).
+	if err := cache.put("key1", bytes.Repeat([]byte{'a'}, 40)); err != nil {
+		t.Fatalf("put key1: %v", err)
+	}
+	if err := cache.put("key2", bytes.Repeat([]byte{'b'}, 40)); err != nil {
+		t.Fatalf("put key2: %v", err)
+	}
+	if got := cache.Size(); got > 100 {
+		t.Fatalf("size after 2 puts = %d, want <= 100", got)
+	}
+
+	// Third put should evict the LRU (key1).
+	if err := cache.put("key3", bytes.Repeat([]byte{'c'}, 40)); err != nil {
+		t.Fatalf("put key3: %v", err)
+	}
+	if got := cache.Size(); got > 100 {
+		t.Fatalf("size after 3 puts = %d, want <= 100", got)
+	}
+
+	// key1 should be evicted, key2 and key3 present.
+	if _, ok := cache.get("key1"); ok {
+		t.Fatal("key1 should have been evicted")
+	}
+	if _, ok := cache.get("key2"); !ok {
+		t.Fatal("key2 should still be cached")
+	}
+	if _, ok := cache.get("key3"); !ok {
+		t.Fatal("key3 should still be cached")
+	}
+}
+
+func TestSendMediaRequiresConnection(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	// Not started: SendMedia should fail with ErrNotConnected.
+	if _, err := acc.SendMedia(ctx, testChat(), types.Bytes("test.png", []byte("data"))); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("SendMedia before connect = %v, want ErrNotConnected", err)
+	}
 	_ = conn
 }

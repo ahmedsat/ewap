@@ -3,14 +3,19 @@ package ewap
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	waTypes "go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/ahmedsat/ewap/internal/engine"
 	"github.com/ahmedsat/ewap/store"
 	"github.com/ahmedsat/ewap/types"
-	waTypes "go.mau.fi/whatsmeow/types"
 )
 
 // Account is one WhatsApp session in an App. Handles are owned by the App and
@@ -352,6 +357,307 @@ func (a *Account) persistOutgoing(msg types.Message) error {
 		a.app.opts.Logger.Warn("ewap: update chat summary", "error", err)
 	}
 	return nil
+}
+
+// mediaTypeFromMime maps a MIME type to a whatsmeow MediaType.
+func mediaTypeFromMime(mime string) whatsmeow.MediaType {
+	switch mime {
+	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif":
+		return whatsmeow.MediaImage
+	case "video/mp4", "video/quicktime", "video/3gp", "video/x-msvideo":
+		return whatsmeow.MediaVideo
+	case "audio/ogg", "audio/mpeg", "audio/wav", "audio/mp4", "audio/amr", "audio/aac":
+		return whatsmeow.MediaAudio
+	default:
+		return whatsmeow.MediaDocument
+	}
+}
+
+// mediaKindFromType returns the media kind string for a whatsmeow MediaType.
+func mediaKindFromType(mediaType whatsmeow.MediaType) string {
+	switch mediaType {
+	case whatsmeow.MediaImage:
+		return "image"
+	case whatsmeow.MediaVideo:
+		return "video"
+	case whatsmeow.MediaAudio:
+		return "audio"
+	case whatsmeow.MediaDocument:
+		return "document"
+	default:
+		return "document"
+	}
+}
+
+// buildMediaMessage constructs a whatsmeow media message from an upload
+// response and source metadata. It fills all CDN fields needed for later
+// download.
+func buildMediaMessage(src types.MediaSource, mediaType whatsmeow.MediaType, resp whatsmeow.UploadResponse, quote *engine.MessageRef, mentions []types.JID) *waE2E.Message {
+	switch mediaType {
+	case whatsmeow.MediaVideo:
+		v := &waE2E.VideoMessage{
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Mimetype:      proto.String(src.MimeType),
+			Caption:       proto.String(src.MimeType),
+		}
+		if len(src.Thumbnail) > 0 {
+			v.JPEGThumbnail = src.Thumbnail
+		}
+		if quote != nil || len(mentions) > 0 {
+			v.ContextInfo = engine.BuildContextInfo(quote, mentions)
+		}
+		return &waE2E.Message{VideoMessage: v}
+	case whatsmeow.MediaAudio:
+		v := &waE2E.AudioMessage{
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Mimetype:      proto.String(src.MimeType),
+		}
+		if quote != nil || len(mentions) > 0 {
+			v.ContextInfo = engine.BuildContextInfo(quote, mentions)
+		}
+		return &waE2E.Message{AudioMessage: v}
+	case whatsmeow.MediaDocument:
+		v := &waE2E.DocumentMessage{
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Mimetype:      proto.String(src.MimeType),
+			FileName:      proto.String(src.Filename),
+		}
+		if quote != nil || len(mentions) > 0 {
+			v.ContextInfo = engine.BuildContextInfo(quote, mentions)
+		}
+		return &waE2E.Message{DocumentMessage: v}
+	case whatsmeow.MediaImage:
+		v := &waE2E.ImageMessage{
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Mimetype:      proto.String(src.MimeType),
+			Caption:       proto.String(src.MimeType),
+		}
+		if len(src.Thumbnail) > 0 {
+			v.JPEGThumbnail = src.Thumbnail
+		}
+		if quote != nil || len(mentions) > 0 {
+			v.ContextInfo = engine.BuildContextInfo(quote, mentions)
+		}
+		return &waE2E.Message{ImageMessage: v}
+	default:
+		v := &waE2E.DocumentMessage{
+			URL:           &resp.URL,
+			DirectPath:    &resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileEncSHA256: resp.FileEncSHA256,
+			FileSHA256:    resp.FileSHA256,
+			FileLength:    &resp.FileLength,
+			Mimetype:      proto.String(src.MimeType),
+			FileName:      proto.String(src.Filename),
+		}
+		if quote != nil || len(mentions) > 0 {
+			v.ContextInfo = engine.BuildContextInfo(quote, mentions)
+		}
+		return &waE2E.Message{DocumentMessage: v}
+	}
+}
+
+// SendMedia uploads src, sends it as a media message to chat, and persists the
+// outgoing message locally. It emits MediaProgress events for the upload.
+func (a *Account) SendMedia(ctx context.Context, chat types.JID, src types.MediaSource, opts ...types.SendOption) (types.MessageID, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return "", err
+	}
+	if chat.IsEmpty() {
+		return "", ErrInvalidJID
+	}
+
+	spec := types.ApplySendOptions(opts...)
+
+	// Read all source data.
+	var data []byte
+	if len(src.Data) > 0 {
+		data = src.Data
+	} else if src.Reader != nil {
+		data, err = io.ReadAll(src.Reader)
+		if err != nil {
+			return "", fmt.Errorf("ewap: read media source: %w", err)
+		}
+	} else {
+		return "", fmt.Errorf("ewap: media source has no data")
+	}
+
+	if a.app.opts.MaxUploadSize > 0 && int64(len(data)) > a.app.opts.MaxUploadSize {
+		return "", ErrMediaTooLarge
+	}
+
+	mediaType := mediaTypeFromMime(src.MimeType)
+	if mediaType == whatsmeow.MediaDocument && src.MimeType == "" {
+		mediaType = whatsmeow.MediaDocument
+	}
+
+	a.emit(MediaProgress{
+		Direction: "upload",
+		Kind:      mediaKindFromType(mediaType),
+		Transfer:  0,
+		Total:     int64(len(data)),
+	})
+
+	resp, err := conn.Upload(runCtx, data, mediaType)
+	if err != nil {
+		return "", fmt.Errorf("ewap: upload media: %w", err)
+	}
+
+	a.emit(MediaProgress{
+		Direction: "upload",
+		Kind:      mediaKindFromType(mediaType),
+		Transfer:  int64(len(data)),
+		Total:     int64(len(data)),
+	})
+
+	var quote *engine.MessageRef
+	if spec.ReplyTo != nil {
+		orig, err := a.app.store.GetMessage(context.Background(), a.JID().String(), chat, *spec.ReplyTo)
+		if err != nil {
+			return "", fmt.Errorf("ewap: load replied message: %w", err)
+		}
+		if orig == nil {
+			return "", ErrChatNotFound
+		}
+		quote = &engine.MessageRef{Chat: chat, Sender: orig.Sender, ID: *spec.ReplyTo}
+	}
+
+	msg := buildMediaMessage(src, mediaType, resp, quote, spec.Mentions)
+
+	id, err := conn.SendMedia(runCtx, chat, msg)
+	if err != nil {
+		return "", fmt.Errorf("ewap: send media: %w", err)
+	}
+
+	out := types.Message{
+		ID:        id,
+		Chat:      chat,
+		Sender:    a.JID(),
+		Outgoing:  true,
+		Timestamp: time.Now(),
+		Type:      mediaTypeToMessageType(mediaType),
+		Body:      src.MimeType,
+		Media: &types.Media{
+			Kind:          mediaKindFromType(mediaType),
+			MimeType:      src.MimeType,
+			Size:          int64(len(data)),
+			Filename:      src.Filename,
+			Caption:       src.MimeType,
+			DirectPath:    resp.DirectPath,
+			MediaKey:      resp.MediaKey,
+			FileSHA256:    resp.FileSHA256,
+			FileEncSHA256: resp.FileEncSHA256,
+		},
+		Status: types.StatusSent,
+	}
+	if len(src.Thumbnail) > 0 {
+		out.Media.Thumbnail = append([]byte(nil), src.Thumbnail...)
+	}
+	if err := a.persistOutgoing(out); err != nil {
+		return id, err
+	}
+	return id, nil
+}
+
+// DownloadMedia downloads the media for message id in chat, using the on-disk
+// cache when possible. A second download for the same media hits the cache
+// without a network call.
+func (a *Account) DownloadMedia(ctx context.Context, chat types.JID, id types.MessageID) ([]byte, error) {
+	conn, runCtx, err := a.requireConnected()
+	if err != nil {
+		return nil, err
+	}
+	if chat.IsEmpty() {
+		return nil, ErrInvalidJID
+	}
+
+	stored, err := a.app.store.GetMessage(context.Background(), a.JID().String(), chat, id)
+	if err != nil {
+		return nil, fmt.Errorf("ewap: get message: %w", err)
+	}
+	if stored == nil || stored.Media == nil {
+		return nil, ErrChatNotFound
+	}
+	if stored.Media.DirectPath == "" {
+		return nil, fmt.Errorf("ewap: message has no downloadable media")
+	}
+
+	mediaType := mediaTypeFromMime(stored.Media.MimeType)
+	key := keyFor(stored.Media.MediaKey, stored.Media.DirectPath)
+
+	// Check cache first.
+	if a.app.mediaCache != nil {
+		if data, ok := a.app.mediaCache.get(key); ok {
+			a.emit(MediaProgress{
+				Direction: "download",
+				Kind:      mediaKindFromType(mediaType),
+				Transfer:  int64(len(data)),
+				Total:     int64(len(data)),
+			})
+			return data, nil
+		}
+	}
+
+	a.emit(MediaProgress{
+		Direction: "download",
+		Kind:      mediaKindFromType(mediaType),
+		Transfer:  0,
+		Total:     int64(stored.Media.Size),
+	})
+
+	data, err := conn.Download(runCtx, stored.Media.DirectPath, stored.Media.MediaKey, stored.Media.FileEncSHA256, stored.Media.FileSHA256, mediaType)
+	if err != nil {
+		return nil, fmt.Errorf("ewap: download media: %w", err)
+	}
+
+	a.emit(MediaProgress{
+		Direction: "download",
+		Kind:      mediaKindFromType(mediaType),
+		Transfer:  int64(len(data)),
+		Total:     int64(len(data)),
+	})
+
+	if a.app.mediaCache != nil {
+		_ = a.app.mediaCache.put(key, data)
+	}
+	return data, nil
+}
+
+// mediaTypeToMessageType maps a whatsmeow MediaType to an ewap MessageType.
+func mediaTypeToMessageType(mediaType whatsmeow.MediaType) types.MessageType {
+	switch mediaType {
+	case whatsmeow.MediaImage:
+		return types.MessageImage
+	case whatsmeow.MediaVideo:
+		return types.MessageVideo
+	case whatsmeow.MediaAudio:
+		return types.MessageAudio
+	case whatsmeow.MediaDocument:
+		return types.MessageDocument
+	default:
+		return types.MessageDocument
+	}
 }
 
 // Start connects a paired account and waits until it is authenticated. An
