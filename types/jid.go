@@ -41,6 +41,16 @@ func ParseJID(s string) (JID, error) {
 	return jid, nil
 }
 
+// MustParseJID parses a JID and panics on error. It is intended for JIDs that
+// are known to be valid, such as those read from our own database.
+func MustParseJID(s string) JID {
+	jid, err := ParseJID(s)
+	if err != nil {
+		panic(fmt.Errorf("ewap: invalid JID %q: %w", s, err))
+	}
+	return jid
+}
+
 // ParseUserJID turns a phone number into a user JID. It accepts the usual
 // formatting: "+20 123 456 7890", "(201) 234-5678", and so on.
 func ParseUserJID(phone string) (JID, error) {

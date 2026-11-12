@@ -193,6 +193,21 @@ func ApplySendOptions(opts ...SendOption) SendSpec {
 	return s
 }
 
+// Page describes a paging window for Messages.
+type Page struct {
+	Limit  int        // default 50
+	Before *MessageID // older than this (exclusive)
+	After  *MessageID // newer than this (exclusive)
+}
+
+// ListOptions describes filtering and paging for list operations.
+type ListOptions struct {
+	Limit      int
+	Offset     int
+	Query      string
+	UnreadOnly bool
+}
+
 // MediaSource is the source of media to be sent. Exactly one of Data or Reader
 // should be provided; Data takes precedence.
 type MediaSource struct {
