@@ -136,7 +136,55 @@ type (
 	HistorySyncDone struct {
 		Count int
 	}
+
+	// GroupParticipant is one row of a group's roster.
+	GroupParticipant struct {
+		JID   waTypes.JID
+		Admin bool
+		Owner bool
+	}
+
+	// GroupInfo carries group metadata. From GetGroupInfo it holds the
+	// complete current state and every pointer is non-nil. From a group
+	// change event, Subject/Topic/Announce/Locked are non-nil only when
+	// that field actually changed, mirroring whatsmeow's optional fields.
+	GroupInfo struct {
+		JID          waTypes.JID
+		Subject      *string
+		Topic        *string
+		Participants []*GroupParticipant
+		VersionID    string
+		Announce     *bool
+		Locked       *bool
+		Sender       waTypes.JID
+		Timestamp    time.Time
+		Join         []waTypes.JID
+		Leave        []waTypes.JID
+		Promote      []waTypes.JID
+		Demote       []waTypes.JID
+	}
+
+	// JoinedGroup reports that the account joined a group. Reason is
+	// "invite" for invite-link joins; Type is "new" for newly created
+	// groups. The embedded info carries the full group state, when reported.
+	JoinedGroup struct {
+		GroupInfo
+		Reason string
+		Type   string
+	}
 )
+
+// Ptr returns a pointer to v. It exists so tests and call sites can build
+// the optional fields of GroupInfo.
+func Ptr[T any](v T) *T { return &v }
+
+// derefJID returns *p or the empty JID when p is nil.
+func derefJID(p *waTypes.JID) waTypes.JID {
+	if p == nil {
+		return waTypes.EmptyJID
+	}
+	return *p
+}
 
 // Conn is the session interface the account layer drives. It is deliberately
 // narrow: everything here can be implemented by a fake in tests.
@@ -174,6 +222,19 @@ type Conn interface {
 	MarkRead(ctx context.Context, ids []waTypes.MessageID, timestamp time.Time, chat, sender waTypes.JID, receiptType ...waTypes.ReceiptType) error
 	SendChatPresence(ctx context.Context, jid waTypes.JID, state waTypes.ChatPresence, media waTypes.ChatPresenceMedia) error
 	SendPresence(ctx context.Context, state waTypes.Presence) error
+
+	// Groups
+	CreateGroup(ctx context.Context, subject string, participants []waTypes.JID) (waTypes.JID, error)
+	GetGroupInfo(ctx context.Context, jid waTypes.JID) (*GroupInfo, error)
+	GroupInviteLink(ctx context.Context, jid waTypes.JID) (string, error)
+	JoinGroup(ctx context.Context, code string) (waTypes.JID, error)
+	LeaveGroup(ctx context.Context, jid waTypes.JID) error
+	SetGroupSubject(ctx context.Context, jid waTypes.JID, subject string) error
+	SetGroupPhoto(ctx context.Context, jid waTypes.JID, png []byte) error
+	AddParticipants(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error
+	RemoveParticipants(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error
+	Promote(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error
+	Demote(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error
 
 	// History sync folding
 	ParseWebMessage(chatJID waTypes.JID, webMsg *waWeb.WebMessageInfo) (*MessageEvent, error)
@@ -256,6 +317,87 @@ func (c *realConn) ParseWebMessage(chatJID waTypes.JID, webMsg *waWeb.WebMessage
 		return nil, err
 	}
 	return NewMessageEvent(evt), nil
+}
+
+func (c *realConn) CreateGroup(ctx context.Context, subject string, participants []waTypes.JID) (waTypes.JID, error) {
+	info, err := c.cli.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: subject, Participants: participants})
+	if err != nil {
+		return waTypes.EmptyJID, err
+	}
+	return info.JID, nil
+}
+
+// groupInfoFromFull maps a complete whatsmeow group-state snapshot (as
+// returned by queries and carried by joined-group events) into engine
+// form. Every optional field is set.
+func groupInfoFromFull(info *waTypes.GroupInfo) GroupInfo {
+	var parts []*GroupParticipant
+	for _, p := range info.Participants {
+		parts = append(parts, &GroupParticipant{JID: p.JID, Admin: p.IsAdmin, Owner: p.IsSuperAdmin})
+	}
+	return GroupInfo{
+		JID:          info.JID,
+		Subject:      Ptr(info.GroupName.Name),
+		Topic:        Ptr(info.GroupTopic.Topic),
+		Participants: parts,
+		VersionID:    info.ParticipantVersionID,
+		Announce:     Ptr(info.GroupAnnounce.IsAnnounce),
+		Locked:       Ptr(info.GroupLocked.IsLocked),
+		Timestamp:    info.GroupCreated,
+	}
+}
+
+func (c *realConn) GetGroupInfo(ctx context.Context, jid waTypes.JID) (*GroupInfo, error) {
+	info, err := c.cli.GetGroupInfo(ctx, jid)
+	if err != nil {
+		return nil, err
+	}
+	mapped := groupInfoFromFull(info)
+	return &mapped, nil
+}
+func (c *realConn) GroupInviteLink(ctx context.Context, jid waTypes.JID) (string, error) {
+	return c.cli.GetGroupInviteLink(ctx, jid, false)
+}
+
+func (c *realConn) JoinGroup(ctx context.Context, code string) (waTypes.JID, error) {
+	jid, err := c.cli.JoinGroupWithLink(ctx, code)
+	if err != nil {
+		return waTypes.EmptyJID, err
+	}
+	return jid, nil
+}
+
+func (c *realConn) LeaveGroup(ctx context.Context, jid waTypes.JID) error {
+	return c.cli.LeaveGroup(ctx, jid)
+}
+
+func (c *realConn) SetGroupSubject(ctx context.Context, jid waTypes.JID, subject string) error {
+	return c.cli.SetGroupName(ctx, jid, subject)
+}
+
+func (c *realConn) SetGroupPhoto(ctx context.Context, jid waTypes.JID, png []byte) error {
+	_, err := c.cli.SetGroupPhoto(ctx, jid, png)
+	return err
+}
+
+func (c *realConn) AddParticipants(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	_, err := c.cli.UpdateGroupParticipants(ctx, jid, ids, whatsmeow.ParticipantChangeAdd)
+	return err
+}
+
+func (c *realConn) RemoveParticipants(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	_, err := c.cli.UpdateGroupParticipants(ctx, jid, ids, whatsmeow.ParticipantChangeRemove)
+	return err
+}
+
+func (c *realConn) Promote(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	_, err := c.cli.UpdateGroupParticipants(ctx, jid, ids, whatsmeow.ParticipantChangePromote)
+	return err
+}
+
+func (c *realConn) Demote(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	_, err := c.cli.UpdateGroupParticipants(ctx, jid, ids, whatsmeow.ParticipantChangeDemote)
+	return err
 }
 
 func (c *realConn) SendText(ctx context.Context, chat waTypes.JID, text string, quote *MessageRef, mentions []waTypes.JID) (waTypes.MessageID, error) {
@@ -531,6 +673,34 @@ func translate(raw any) any {
 			}
 		}
 		return HistorySync{Conversations: convs}
+	case *events.JoinedGroup:
+		full := groupInfoFromFull(&ev.GroupInfo)
+		full.Sender = derefJID(ev.Sender)
+		return JoinedGroup{GroupInfo: full, Reason: ev.Reason, Type: ev.Type}
+	case *events.GroupInfo:
+		mapped := GroupInfo{
+			JID:       ev.JID,
+			VersionID: ev.ParticipantVersionID,
+			Timestamp: ev.Timestamp,
+			Sender:    derefJID(ev.Sender),
+			Join:      ev.Join,
+			Leave:     ev.Leave,
+			Promote:   ev.Promote,
+			Demote:    ev.Demote,
+		}
+		if ev.Name != nil {
+			mapped.Subject = Ptr(ev.Name.Name)
+		}
+		if ev.Topic != nil {
+			mapped.Topic = Ptr(ev.Topic.Topic)
+		}
+		if ev.Announce != nil {
+			mapped.Announce = Ptr(ev.Announce.IsAnnounce)
+		}
+		if ev.Locked != nil {
+			mapped.Locked = Ptr(ev.Locked.IsLocked)
+		}
+		return mapped
 	default:
 		return nil
 	}

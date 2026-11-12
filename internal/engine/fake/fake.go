@@ -58,6 +58,23 @@ type Conn struct {
 	ParseWebMessageErr    error
 	ParseWebMessageResult *engine.MessageEvent
 
+	// Group behavior knobs.
+	CreateGroupErr        error
+	CreateGroupJID        waTypes.JID
+	GetGroupInfoErr       error
+	GetGroupInfoResult    *engine.GroupInfo
+	JoinGroupErr          error
+	JoinGroupJID          waTypes.JID
+	LeaveGroupErr         error
+	SetGroupSubjectErr    error
+	SetGroupPhotoErr      error
+	AddParticipantsErr    error
+	RemoveParticipantsErr error
+	PromoteErr            error
+	DemoteErr             error
+	GroupInviteLinkErr    error
+	GroupInviteLinkValue  string
+
 	connected bool
 	loggedIn  bool
 }
@@ -435,4 +452,118 @@ func (c *Conn) ParseWebMessage(chatJID waTypes.JID, webMsg *waWeb.WebMessageInfo
 		RawMessage: webMsg.GetMessage(),
 	}
 	return engine.NewMessageEvent(evt), nil
+}
+
+// CreateGroup records the call and returns the configured group JID.
+func (c *Conn) CreateGroup(ctx context.Context, subject string, participants []waTypes.JID) (waTypes.JID, error) {
+	c.mu.Lock()
+	c.record("CreateGroup")
+	err := c.CreateGroupErr
+	jid := c.CreateGroupJID
+	c.mu.Unlock()
+	if err != nil {
+		return waTypes.EmptyJID, err
+	}
+	return jid, nil
+}
+
+// GetGroupInfo records the call and returns the configured group info.
+func (c *Conn) GetGroupInfo(ctx context.Context, jid waTypes.JID) (*engine.GroupInfo, error) {
+	c.mu.Lock()
+	c.record("GetGroupInfo")
+	err := c.GetGroupInfoErr
+	info := c.GetGroupInfoResult
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if info != nil {
+		return info, nil
+	}
+	return &engine.GroupInfo{JID: jid}, nil
+}
+
+// JoinGroup records the call and returns the configured group JID.
+func (c *Conn) JoinGroup(ctx context.Context, code string) (waTypes.JID, error) {
+	c.mu.Lock()
+	c.record("JoinGroup")
+	err := c.JoinGroupErr
+	jid := c.JoinGroupJID
+	c.mu.Unlock()
+	if err != nil {
+		return waTypes.EmptyJID, err
+	}
+	return jid, nil
+}
+
+// LeaveGroup records the call.
+func (c *Conn) LeaveGroup(ctx context.Context, jid waTypes.JID) error {
+	c.mu.Lock()
+	c.record("LeaveGroup")
+	err := c.LeaveGroupErr
+	c.mu.Unlock()
+	return err
+}
+
+// SetGroupSubject records the call and returns the configured error.
+func (c *Conn) SetGroupSubject(ctx context.Context, jid waTypes.JID, subject string) error {
+	c.mu.Lock()
+	c.record("SetGroupSubject")
+	err := c.SetGroupSubjectErr
+	c.mu.Unlock()
+	return err
+}
+
+// SetGroupPhoto records the call and returns the configured error.
+func (c *Conn) SetGroupPhoto(ctx context.Context, jid waTypes.JID, png []byte) error {
+	c.mu.Lock()
+	c.record("SetGroupPhoto")
+	err := c.SetGroupPhotoErr
+	c.mu.Unlock()
+	return err
+}
+
+// AddParticipants records the call and returns the configured error.
+func (c *Conn) AddParticipants(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	c.mu.Lock()
+	c.record("AddParticipants")
+	err := c.AddParticipantsErr
+	c.mu.Unlock()
+	return err
+}
+
+// RemoveParticipants records the call and returns the configured error.
+func (c *Conn) RemoveParticipants(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	c.mu.Lock()
+	c.record("RemoveParticipants")
+	err := c.RemoveParticipantsErr
+	c.mu.Unlock()
+	return err
+}
+
+// Promote records the call and returns the configured error.
+func (c *Conn) Promote(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	c.mu.Lock()
+	c.record("Promote")
+	err := c.PromoteErr
+	c.mu.Unlock()
+	return err
+}
+
+// Demote records the call and returns the configured error.
+func (c *Conn) Demote(ctx context.Context, jid waTypes.JID, ids []waTypes.JID) error {
+	c.mu.Lock()
+	c.record("Demote")
+	err := c.DemoteErr
+	c.mu.Unlock()
+	return err
+}
+
+// GroupInviteLink records the call and returns the configured invite link.
+func (c *Conn) GroupInviteLink(ctx context.Context, jid waTypes.JID) (string, error) {
+	c.mu.Lock()
+	c.record("GroupInviteLink")
+	link := c.GroupInviteLinkValue
+	c.mu.Unlock()
+	return link, c.GroupInviteLinkErr
 }

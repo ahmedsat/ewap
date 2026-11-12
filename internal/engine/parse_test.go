@@ -120,3 +120,97 @@ func TestTranslateUndecryptableMessage(t *testing.T) {
 		t.Fatalf("translated = %+v", got)
 	}
 }
+
+func TestTranslateGroupInfoCarriesOnlyChanges(t *testing.T) {
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	member := waTypes.NewJID("202222222200", waTypes.DefaultUserServer)
+	sender := waTypes.NewJID("201111111111", waTypes.DefaultUserServer)
+	ts := time.Now()
+
+	// A bare membership event carries no metadata deltas: optional fields
+	// must stay nil so the account layer does not fan out phantom changes.
+	bare, ok := translate(&events.GroupInfo{
+		JID:       group,
+		Sender:    &sender,
+		Timestamp: ts,
+		Join:      []waTypes.JID{member},
+		Leave:     []waTypes.JID{sender},
+		Promote:   nil,
+		Demote:    nil,
+		Name:      nil,
+		Topic:     nil,
+		Announce:  nil,
+		Locked:    nil,
+	}).(GroupInfo)
+	if !ok {
+		t.Fatalf("translate returned %T", translate(&events.GroupInfo{}))
+	}
+	if bare.Subject != nil || bare.Topic != nil || bare.Announce != nil || bare.Locked != nil {
+		t.Fatalf("bare event produced deltas: %+v", bare)
+	}
+	if len(bare.Join) != 1 || bare.Join[0] != member {
+		t.Fatalf("join = %v", bare.Join)
+	}
+	if len(bare.Leave) != 1 || bare.Leave[0] != sender {
+		t.Fatalf("leave = %v", bare.Leave)
+	}
+	if bare.Sender != sender || !bare.Timestamp.Equal(ts) {
+		t.Fatalf("sender/timestamp = %+v", bare)
+	}
+
+	// A settings change whose new value is false must survive translation;
+	// a pointer is the only way to distinguish "changed to off" from
+	// "unchanged".
+	toggled, ok := translate(&events.GroupInfo{
+		JID:       group,
+		Timestamp: ts,
+		Name:      &waTypes.GroupName{Name: "renamed"},
+		Topic:     &waTypes.GroupTopic{},
+		Locked:    &waTypes.GroupLocked{IsLocked: false},
+		Announce:  &waTypes.GroupAnnounce{IsAnnounce: false},
+	}).(GroupInfo)
+	if !ok {
+		t.Fatalf("translate returned %T", translate(&events.GroupInfo{}))
+	}
+	if toggled.Subject == nil || *toggled.Subject != "renamed" {
+		t.Fatalf("subject = %v", toggled.Subject)
+	}
+	if toggled.Topic == nil || *toggled.Topic != "" {
+		t.Fatalf("topic = %v, want pointer to empty (cleared)", toggled.Topic)
+	}
+	if toggled.Locked == nil || *toggled.Locked != false {
+		t.Fatalf("locked = %v, want pointer to false", toggled.Locked)
+	}
+	if toggled.Announce == nil || *toggled.Announce != false {
+		t.Fatalf("announce = %v, want pointer to false", toggled.Announce)
+	}
+}
+
+func TestTranslateJoinedGroupCarriesFullState(t *testing.T) {
+	group := waTypes.NewJID("12345678901234", waTypes.GroupServer)
+	member := waTypes.NewJID("202222222200", waTypes.DefaultUserServer)
+
+	got, ok := translate(&events.JoinedGroup{
+		Reason: "invite",
+		Type:   "new",
+		GroupInfo: waTypes.GroupInfo{
+			JID: group,
+			Participants: []waTypes.GroupParticipant{
+				{JID: member, IsAdmin: true},
+			},
+			GroupName: waTypes.GroupName{Name: "launch"},
+		},
+	}).(JoinedGroup)
+	if !ok {
+		t.Fatalf("translate returned %T", translate(&events.JoinedGroup{}))
+	}
+	if got.Reason != "invite" || got.Type != "new" {
+		t.Fatalf("reason/type = %+v", got)
+	}
+	if got.Subject == nil || *got.Subject != "launch" {
+		t.Fatalf("subject = %v", got.Subject)
+	}
+	if len(got.Participants) != 1 || got.Participants[0].JID != member || !got.Participants[0].Admin {
+		t.Fatalf("participants = %+v", got.Participants)
+	}
+}
