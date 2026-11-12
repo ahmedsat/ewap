@@ -143,3 +143,49 @@ type MessageEdit struct {
 	Body     string
 	EditedAt time.Time
 }
+
+// OutgoingMessage is the content of a message to be sent.
+type OutgoingMessage struct {
+	Type  MessageType
+	Body  string
+	Media *Media
+	// Location is set when Type is MessageLocation.
+	Location *Location
+}
+
+// SendSpec collects optional send behaviour. Zero values mean defaults.
+type SendSpec struct {
+	ReplyTo         *MessageID
+	Mentions        []JID
+	MentionEveryone bool
+}
+
+// SendOption configures a send operation.
+type SendOption func(*SendSpec)
+
+// ReplyingTo makes the message a reply to id. The original message is quoted via
+// ContextInfo.
+func ReplyingTo(id MessageID) SendOption {
+	return func(s *SendSpec) { s.ReplyTo = &id }
+}
+
+// WithMentions mentions the given users in the message.
+func WithMentions(ids ...JID) SendOption {
+	return func(s *SendSpec) {
+		s.Mentions = append(s.Mentions, ids...)
+	}
+}
+
+// MentionEveryone mentions every participant in a group.
+func MentionEveryone() SendOption {
+	return func(s *SendSpec) { s.MentionEveryone = true }
+}
+
+// ApplySendOptions applies the given options and returns the resulting spec.
+func ApplySendOptions(opts ...SendOption) SendSpec {
+	var s SendSpec
+	for _, opt := range opts {
+		opt(&s)
+	}
+	return s
+}
