@@ -382,3 +382,117 @@ func parseJIDOrEmpty(s string) types.JID {
 	}
 	return jid
 }
+
+// ListMessages returns messages for a chat, newest first. Paging walks
+// backward (older) with Before or forward (newer) with After, without
+// duplicates at the boundary.
+func (s *SQLStore) ListMessages(ctx context.Context, accountJID string, chat types.JID, page types.Page) ([]types.Message, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if accountJID == "" {
+		return nil, fmt.Errorf("ewap: account JID is required")
+	}
+	if chat.IsEmpty() {
+		return nil, fmt.Errorf("ewap: chat JID is required")
+	}
+
+	limit := page.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	pageSize := limit
+	// Fetch one extra to detect whether there are more results.
+	limit++
+
+	query := `SELECT id, sender_jid, ts, outgoing, type, body, media_json, location_json,
+	           reply_to, mentions_json, status, edited, edit_count, edited_at,
+	           view_once, system, raw_json
+	         FROM ewap_messages
+	         WHERE account_jid = ? AND chat_jid = ?`
+	args := []any{accountJID, chat.String()}
+
+	if page.Before != nil && *page.Before != "" {
+		query += ` AND ts < (SELECT ts FROM ewap_messages
+		                  WHERE account_jid = ? AND chat_jid = ? AND id = ?)`
+		args = append(args, accountJID, chat.String(), string(*page.Before))
+	}
+	if page.After != nil && *page.After != "" {
+		query += ` AND ts > (SELECT ts FROM ewap_messages
+		                  WHERE account_jid = ? AND chat_jid = ? AND id = ?)`
+		args = append(args, accountJID, chat.String(), string(*page.After))
+	}
+
+	query += ` ORDER BY ts DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("ewap: list messages: %w", err)
+	}
+	defer func() {
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+	}()
+
+	var out []types.Message
+	for rows.Next() {
+		var msg types.Message
+		var idStr, sender, replyTo string
+		var ts, editedAt int64
+		var outgoing, edited, viewOnce int
+		var system int
+		var typ, status int
+		var media, location, mentions, raw []byte
+		if err := rows.Scan(
+			&idStr, &sender, &ts, &outgoing, &typ, &msg.Body, &media, &location,
+			&replyTo, &mentions, &status, &edited, &msg.EditCount, &editedAt,
+			&viewOnce, &system, &raw,
+		); err != nil {
+			return nil, fmt.Errorf("ewap: scan message: %w", err)
+		}
+		msg.ID = types.MessageID(idStr)
+		msg.Chat = chat
+		msg.Sender = parseJIDOrEmpty(sender)
+		msg.Timestamp = millisToTime(ts)
+		msg.Outgoing = outgoing != 0
+		msg.Type = types.MessageType(typ)
+		msg.Status = types.MessageStatus(status)
+		msg.Edited = edited != 0
+		msg.EditedAt = millisToTime(editedAt)
+		msg.ViewOnce = viewOnce != 0
+		msg.System = system != 0
+		msg.RawJSON = append(json.RawMessage(nil), raw...)
+		if msg.ReplyTo == nil && replyTo != "" {
+			id := types.MessageID(replyTo)
+			msg.ReplyTo = &id
+		}
+		if err := unmarshalJSON(media, &msg.Media); err != nil {
+			return nil, fmt.Errorf("ewap: decode media: %w", err)
+		}
+		if err := unmarshalJSON(location, &msg.Location); err != nil {
+			return nil, fmt.Errorf("ewap: decode location: %w", err)
+		}
+		var jids []string
+		if err := unmarshalJSON(mentions, &jids); err != nil {
+			return nil, fmt.Errorf("ewap: decode mentions: %w", err)
+		}
+		for _, js := range jids {
+			if jid, err := types.ParseJID(js); err == nil {
+				msg.Mentions = append(msg.Mentions, jid)
+			}
+		}
+		out = append(out, msg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("ewap: iterate messages: %w", err)
+	}
+
+	// The query fetched pageSize+1 rows; trim back down to the requested page.
+	if len(out) > pageSize {
+		out = out[:pageSize]
+	}
+
+	return out, nil
+}
