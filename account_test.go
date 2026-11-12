@@ -729,3 +729,268 @@ func TestBlockOnFullBlocks(t *testing.T) {
 		t.Fatalf("dropped = %d, want 0 (BlockOnFull must not drop)", got)
 	}
 }
+
+func TestSendTextPersistsOutgoing(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	id, err := acc.SendText(ctx, chat, "hello world")
+	if err != nil {
+		t.Fatalf("SendText: %v", err)
+	}
+	if id == "" {
+		t.Fatal("SendText returned empty ID")
+	}
+	if n := conn.CallCount("SendText"); n != 1 {
+		t.Fatalf("SendText calls = %d, want 1", n)
+	}
+
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), chat, id)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("sent message was not persisted")
+	}
+	if stored.Body != "hello world" {
+		t.Fatalf("body = %q", stored.Body)
+	}
+	if !stored.Outgoing {
+		t.Fatal("sent message not marked outgoing")
+	}
+	if stored.Status != types.StatusSent {
+		t.Fatalf("status = %v, want sent", stored.Status)
+	}
+}
+
+func TestReplyQuotesOriginal(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	sender := testSender(1)
+	// Seed an incoming message to reply to.
+	origID := types.MessageID("ORIGINAL-1")
+	conn.Emit(msgEvent("ORIGINAL-1", "original body", sender, false))
+	waitEvent(t, acc.Subscribe(DropOldest(8)), func(ev Event) bool {
+		_, ok := ev.(IncomingMessage)
+		return ok
+	})
+
+	id, err := acc.Reply(ctx, chat, origID, "reply body")
+	if err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	if id == "" {
+		t.Fatal("Reply returned empty ID")
+	}
+	if n := conn.CallCount("SendText"); n != 1 {
+		t.Fatalf("SendText calls = %d, want 1", n)
+	}
+
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), chat, id)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil || stored.Body != "reply body" {
+		t.Fatalf("stored reply = %+v", stored)
+	}
+}
+
+func TestSendReactionEditRevoke(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	id := types.MessageID("MSG-1")
+
+	if err := acc.SendReaction(ctx, chat, id, "❤️"); err != nil {
+		t.Fatalf("SendReaction: %v", err)
+	}
+	if err := acc.EditText(ctx, chat, id, "edited text"); err != nil {
+		t.Fatalf("EditText: %v", err)
+	}
+	if err := acc.Revoke(ctx, chat, id); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	if n := conn.CallCount("SendReaction"); n != 1 {
+		t.Fatalf("SendReaction calls = %d, want 1", n)
+	}
+	if n := conn.CallCount("EditText"); n != 1 {
+		t.Fatalf("EditText calls = %d, want 1", n)
+	}
+	if n := conn.CallCount("Revoke"); n != 1 {
+		t.Fatalf("Revoke calls = %d, want 1", n)
+	}
+}
+
+func TestMarkReadUpdatesStatus(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	id := types.MessageID("MSG-1")
+	// Seed a stored outgoing message.
+	if err := app.Store().PutMessage(ctx, acc.JID().String(), types.Message{
+		ID:        id,
+		Chat:      chat,
+		Sender:    testSender(1),
+		Outgoing:  true,
+		Timestamp: time.Now(),
+		Type:      types.MessageText,
+		Body:      "outgoing",
+		Status:    types.StatusSent,
+	}); err != nil {
+		t.Fatalf("PutMessage: %v", err)
+	}
+
+	if err := acc.MarkRead(ctx, chat, id); err != nil {
+		t.Fatalf("MarkRead: %v", err)
+	}
+	if n := conn.CallCount("MarkRead"); n != 1 {
+		t.Fatalf("MarkRead calls = %d, want 1", n)
+	}
+
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), chat, id)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil || stored.Status != types.StatusRead {
+		t.Fatalf("status = %v, want read", stored.Status)
+	}
+}
+
+func TestSetTypingAndOnline(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	if err := acc.SetTyping(ctx, chat, true); err != nil {
+		t.Fatalf("SetTyping(true): %v", err)
+	}
+	if err := acc.SetTyping(ctx, chat, false); err != nil {
+		t.Fatalf("SetTyping(false): %v", err)
+	}
+	if err := acc.SetOnline(ctx, true); err != nil {
+		t.Fatalf("SetOnline(true): %v", err)
+	}
+	if err := acc.SetOnline(ctx, false); err != nil {
+		t.Fatalf("SetOnline(false): %v", err)
+	}
+
+	if n := conn.CallCount("SendChatPresence"); n != 2 {
+		t.Fatalf("SendChatPresence calls = %d, want 2", n)
+	}
+	if n := conn.CallCount("SendPresence"); n != 2 {
+		t.Fatalf("SendPresence calls = %d, want 2", n)
+	}
+}
+
+func TestReceiptEventUpdatesStoredStatus(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	chat := testChat()
+	id := types.MessageID("MSG-1")
+	if err := app.Store().PutMessage(ctx, acc.JID().String(), types.Message{
+		ID:        id,
+		Chat:      chat,
+		Sender:    testSender(1),
+		Outgoing:  true,
+		Timestamp: time.Now(),
+		Type:      types.MessageText,
+		Body:      "outgoing",
+		Status:    types.StatusSent,
+	}); err != nil {
+		t.Fatalf("PutMessage: %v", err)
+	}
+
+	sub := acc.Subscribe(DropOldest(8))
+	defer sub.Close()
+
+	now := time.Now()
+	conn.Emit(engine.Receipt{
+		Chat:   chat,
+		Sender: testSender(1),
+		IDs:    []types.MessageID{id},
+		Type:   waTypes.ReceiptTypeRead,
+		At:     now,
+	})
+
+	got := waitEvent(t, sub, func(ev Event) bool {
+		r, ok := ev.(Receipt)
+		return ok && len(r.MessageIDs) == 1 && r.MessageIDs[0] == id
+	})
+	if got == nil {
+		t.Fatal("never got Receipt event")
+	}
+
+	stored, err := app.Store().GetMessage(ctx, acc.JID().String(), chat, id)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if stored == nil || stored.Status != types.StatusRead {
+		t.Fatalf("status = %v, want read", stored.Status)
+	}
+}
+
+func TestSendRequiresConnection(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	// Not started: sends should fail with ErrNotConnected.
+	if _, err := acc.SendText(ctx, testChat(), "hi"); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("SendText before connect = %v, want ErrNotConnected", err)
+	}
+	if err := acc.SetTyping(ctx, testChat(), true); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("SetTyping before connect = %v, want ErrNotConnected", err)
+	}
+
+	_ = conn
+}
