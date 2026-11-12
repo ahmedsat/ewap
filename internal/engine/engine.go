@@ -14,6 +14,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	waStore "go.mau.fi/whatsmeow/store"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -108,6 +109,33 @@ type (
 		Unavailable bool
 		LastSeen    time.Time
 	}
+
+	// HistorySyncMessage is one pre-parse message inside a history batch.
+	HistorySyncMessage struct {
+		WebMsg *waWeb.WebMessageInfo
+	}
+
+	// HistorySyncConversation is one chat within a history-sync batch.
+	HistorySyncConversation struct {
+		JID      waTypes.JID
+		Messages []*HistorySyncMessage
+	}
+
+	// HistorySync is a batch of historical messages folded into local storage.
+	HistorySync struct {
+		Conversations []HistorySyncConversation
+	}
+
+	// HistorySyncProgress is emitted while folding a history batch.
+	HistorySyncProgress struct {
+		Total  int
+		Synced int
+	}
+
+	// HistorySyncDone is emitted when a history batch finishes folding.
+	HistorySyncDone struct {
+		Count int
+	}
 )
 
 // Conn is the session interface the account layer drives. It is deliberately
@@ -146,6 +174,9 @@ type Conn interface {
 	MarkRead(ctx context.Context, ids []waTypes.MessageID, timestamp time.Time, chat, sender waTypes.JID, receiptType ...waTypes.ReceiptType) error
 	SendChatPresence(ctx context.Context, jid waTypes.JID, state waTypes.ChatPresence, media waTypes.ChatPresenceMedia) error
 	SendPresence(ctx context.Context, state waTypes.Presence) error
+
+	// History sync folding
+	ParseWebMessage(chatJID waTypes.JID, webMsg *waWeb.WebMessageInfo) (*MessageEvent, error)
 }
 
 // New wraps a whatsmeow device in a Conn. Automatic reconnection is disabled:
@@ -217,6 +248,14 @@ func (c *realConn) SendChatPresence(ctx context.Context, jid waTypes.JID, state 
 
 func (c *realConn) SendPresence(ctx context.Context, state waTypes.Presence) error {
 	return c.cli.SendPresence(ctx, state)
+}
+
+func (c *realConn) ParseWebMessage(chatJID waTypes.JID, webMsg *waWeb.WebMessageInfo) (*MessageEvent, error) {
+	evt, err := c.cli.ParseWebMessage(chatJID, webMsg)
+	if err != nil {
+		return nil, err
+	}
+	return NewMessageEvent(evt), nil
 }
 
 func (c *realConn) SendText(ctx context.Context, chat waTypes.JID, text string, quote *MessageRef, mentions []waTypes.JID) (waTypes.MessageID, error) {
@@ -470,6 +509,28 @@ func translate(raw any) any {
 			Unavailable: ev.Unavailable,
 			LastSeen:    ev.LastSeen,
 		}
+	case *events.HistorySync:
+		var convs []HistorySyncConversation
+		if ev.Data != nil {
+			for _, conv := range ev.Data.Conversations {
+				if conv == nil || conv.ID == nil {
+					continue
+				}
+				cid, err := waTypes.ParseJID(*conv.ID)
+				if err != nil {
+					continue
+				}
+				msgs := make([]*HistorySyncMessage, 0, len(conv.Messages))
+				for _, hm := range conv.Messages {
+					if hm == nil || hm.Message == nil {
+						continue
+					}
+					msgs = append(msgs, &HistorySyncMessage{WebMsg: hm.Message})
+				}
+				convs = append(convs, HistorySyncConversation{JID: cid, Messages: msgs})
+			}
+		}
+		return HistorySync{Conversations: convs}
 	default:
 		return nil
 	}

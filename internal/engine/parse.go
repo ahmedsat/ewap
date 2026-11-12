@@ -18,10 +18,11 @@ type MessageEvent struct {
 	Edit    bool
 }
 
-// parseMessage turns a whatsmeow message event into the public model. It
-// returns nil for events that are not user-visible messages (reactions,
-// revokes, receipts carried in protocol messages).
-func parseMessage(ev *events.Message) *MessageEvent {
+// NewMessageEvent normalizes a whatsmeow message event into the ewap model.
+// It returns nil when the payload is not a user-visible message (reactions,
+// revokes, history-sync notifications, key shares, and similar protocol
+// traffic).
+func NewMessageEvent(ev *events.Message) *MessageEvent {
 	if ev == nil || ev.Info.Chat.IsEmpty() || ev.Info.ID == "" {
 		return nil
 	}
@@ -74,6 +75,13 @@ func parseMessage(ev *events.Message) *MessageEvent {
 	applyContent(&msg, content)
 	msg.RawJSON = marshalRaw(ev.RawMessage)
 	return &MessageEvent{Message: msg, Edit: edit}
+}
+
+// parseMessage turns a whatsmeow message event into the public model. It
+// returns nil for events that are not user-visible messages (reactions,
+// revokes, receipts carried in protocol messages).
+func parseMessage(ev *events.Message) *MessageEvent {
+	return NewMessageEvent(ev)
 }
 
 func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {

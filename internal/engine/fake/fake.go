@@ -13,7 +13,9 @@ import (
 	"go.mau.fi/whatsmeow"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"github.com/ahmedsat/ewap/internal/engine"
 )
@@ -51,6 +53,10 @@ type Conn struct {
 	UploadResp   whatsmeow.UploadResponse // custom upload response
 	DownloadErr  error                    // if set, Download returns this error
 	DownloadData []byte                   // data returned by Download
+
+	// History sync behavior knobs.
+	ParseWebMessageErr    error
+	ParseWebMessageResult *engine.MessageEvent
 
 	connected bool
 	loggedIn  bool
@@ -400,4 +406,33 @@ func (c *Conn) SendMedia(ctx context.Context, chat waTypes.JID, msg *waE2E.Messa
 		return resp, nil
 	}
 	return waTypes.MessageID("fake-msg-id"), nil
+}
+
+// ParseWebMessage records the call and returns the configured result.
+func (c *Conn) ParseWebMessage(chatJID waTypes.JID, webMsg *waWeb.WebMessageInfo) (*engine.MessageEvent, error) {
+	c.mu.Lock()
+	c.record("ParseWebMessage")
+	err := c.ParseWebMessageErr
+	result := c.ParseWebMessageResult
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if result != nil {
+		return result, nil
+	}
+	evt := &events.Message{
+		SourceWebMsg: webMsg,
+		Info: waTypes.MessageInfo{
+			MessageSource: waTypes.MessageSource{
+				Chat:     chatJID,
+				IsFromMe: webMsg.GetKey().GetFromMe(),
+				IsGroup:  chatJID.Server == waTypes.GroupServer,
+			},
+			ID:        waTypes.MessageID(webMsg.GetKey().GetID()),
+			Timestamp: time.Unix(int64(webMsg.GetMessageTimestamp()), 0),
+		},
+		RawMessage: webMsg.GetMessage(),
+	}
+	return engine.NewMessageEvent(evt), nil
 }
