@@ -12,12 +12,22 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/ahmedsat/ewap/internal/whatslog"
 )
+
+// MessageRef identifies a message for quoting (reply) or targeting (edit/revoke).
+type MessageRef struct {
+	Chat, Sender waTypes.JID
+	ID           waTypes.MessageID
+}
 
 // QRItem is one frame (or terminal status) from the pairing channel.
 type QRItem struct {
@@ -74,6 +84,30 @@ type (
 		IsFromMe      bool
 		IsUnavailable bool
 	}
+
+	// Receipt reports delivery/read status for one or more messages.
+	Receipt struct {
+		Chat   waTypes.JID
+		Sender waTypes.JID
+		IDs    []waTypes.MessageID
+		Type   waTypes.ReceiptType
+		At     time.Time
+	}
+
+	// ChatPresence is a typing state update for a chat.
+	ChatPresence struct {
+		Chat   waTypes.JID
+		Sender waTypes.JID
+		State  waTypes.ChatPresence
+		Media  waTypes.ChatPresenceMedia
+	}
+
+	// Presence is a contact's online/offline state.
+	Presence struct {
+		From        waTypes.JID
+		Unavailable bool
+		LastSeen    time.Time
+	}
 )
 
 // Conn is the session interface the account layer drives. It is deliberately
@@ -90,6 +124,23 @@ type Conn interface {
 
 	AddEventHandler(handler func(any)) uint32
 	RemoveEventHandler(id uint32)
+
+	// Sending
+	GenerateMessageID() waTypes.MessageID
+	BuildMessageKey(chat, sender waTypes.JID, id waTypes.MessageID) *waCommon.MessageKey
+	BuildReaction(chat, sender waTypes.JID, id waTypes.MessageID, reaction string) *waE2E.Message
+	SendMessage(ctx context.Context, to waTypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (waTypes.MessageID, error)
+
+	// Send helpers that build whatsmeow protos internally.
+	SendText(ctx context.Context, chat waTypes.JID, text string, quote *MessageRef, mentions []waTypes.JID) (waTypes.MessageID, error)
+	SendReaction(ctx context.Context, chat, sender waTypes.JID, id waTypes.MessageID, emoji string) error
+	EditText(ctx context.Context, chat waTypes.JID, id waTypes.MessageID, text string) error
+	Revoke(ctx context.Context, chat waTypes.JID, id waTypes.MessageID) error
+
+	// Receipts and presence
+	MarkRead(ctx context.Context, ids []waTypes.MessageID, timestamp time.Time, chat, sender waTypes.JID, receiptType ...waTypes.ReceiptType) error
+	SendChatPresence(ctx context.Context, jid waTypes.JID, state waTypes.ChatPresence, media waTypes.ChatPresenceMedia) error
+	SendPresence(ctx context.Context, state waTypes.Presence) error
 }
 
 // New wraps a whatsmeow device in a Conn. Automatic reconnection is disabled:
@@ -132,6 +183,123 @@ func (c *realConn) AddEventHandler(handler func(any)) uint32 {
 }
 
 func (c *realConn) RemoveEventHandler(id uint32) { c.cli.RemoveEventHandler(id) }
+
+func (c *realConn) GenerateMessageID() waTypes.MessageID { return c.cli.GenerateMessageID() }
+
+func (c *realConn) BuildReaction(chat, sender waTypes.JID, id waTypes.MessageID, reaction string) *waE2E.Message {
+	return c.cli.BuildReaction(chat, sender, id, reaction)
+}
+
+func (c *realConn) BuildMessageKey(chat, sender waTypes.JID, id waTypes.MessageID) *waCommon.MessageKey {
+	return c.cli.BuildMessageKey(chat, sender, id)
+}
+
+func (c *realConn) SendMessage(ctx context.Context, to waTypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (waTypes.MessageID, error) {
+	resp, err := c.cli.SendMessage(ctx, to, message, extra...)
+	if err != nil {
+		return "", err
+	}
+	return resp.ID, nil
+}
+
+func (c *realConn) MarkRead(ctx context.Context, ids []waTypes.MessageID, timestamp time.Time, chat, sender waTypes.JID, receiptType ...waTypes.ReceiptType) error {
+	return c.cli.MarkRead(ctx, ids, timestamp, chat, sender, receiptType...)
+}
+
+func (c *realConn) SendChatPresence(ctx context.Context, jid waTypes.JID, state waTypes.ChatPresence, media waTypes.ChatPresenceMedia) error {
+	return c.cli.SendChatPresence(ctx, jid, state, media)
+}
+
+func (c *realConn) SendPresence(ctx context.Context, state waTypes.Presence) error {
+	return c.cli.SendPresence(ctx, state)
+}
+
+func (c *realConn) SendText(ctx context.Context, chat waTypes.JID, text string, quote *MessageRef, mentions []waTypes.JID) (waTypes.MessageID, error) {
+	return c.SendMessage(ctx, chat, buildTextMessage(text, quote, mentions))
+}
+
+func (c *realConn) SendReaction(ctx context.Context, chat, sender waTypes.JID, id waTypes.MessageID, emoji string) error {
+	msg := c.cli.BuildReaction(chat, sender, id, emoji)
+	_, err := c.cli.SendMessage(ctx, chat, msg)
+	return err
+}
+
+func (c *realConn) EditText(ctx context.Context, chat waTypes.JID, id waTypes.MessageID, text string) error {
+	_, err := c.cli.SendMessage(ctx, chat, buildEditMessage(chat, id, text))
+	return err
+}
+
+func (c *realConn) Revoke(ctx context.Context, chat waTypes.JID, id waTypes.MessageID) error {
+	_, err := c.cli.SendMessage(ctx, chat, buildRevokeMessage(chat, id))
+	return err
+}
+
+// buildTextMessage builds a text message, using ExtendedTextMessage with
+// ContextInfo when quoting or mentioning, otherwise Conversation.
+func buildTextMessage(text string, quote *MessageRef, mentions []waTypes.JID) *waE2E.Message {
+	if quote != nil || len(mentions) > 0 {
+		return &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(text),
+				ContextInfo: buildContextInfo(quote, mentions),
+			},
+		}
+	}
+	return &waE2E.Message{Conversation: proto.String(text)}
+}
+
+// buildEditMessage builds a ProtocolMessage of type MESSAGE_EDIT whose key
+// targets id and whose edited message carries the new text.
+func buildEditMessage(chat waTypes.JID, id waTypes.MessageID, text string) *waE2E.Message {
+	return &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Key: &waCommon.MessageKey{
+				RemoteJID: proto.String(chat.String()),
+				FromMe:    proto.Bool(true),
+				ID:        proto.String(string(id)),
+			},
+			Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			EditedMessage: &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text: proto.String(text),
+				},
+			},
+		},
+	}
+}
+
+// buildRevokeMessage builds a ProtocolMessage of type REVOKE targeting id.
+func buildRevokeMessage(chat waTypes.JID, id waTypes.MessageID) *waE2E.Message {
+	return &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Key: &waCommon.MessageKey{
+				RemoteJID: proto.String(chat.String()),
+				FromMe:    proto.Bool(true),
+				ID:        proto.String(string(id)),
+			},
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+		},
+	}
+}
+
+// buildContextInfo turns ewap-level send options into a whatsmeow ContextInfo.
+func buildContextInfo(quote *MessageRef, mentions []waTypes.JID) *waE2E.ContextInfo {
+	ctx := &waE2E.ContextInfo{}
+	if quote != nil {
+		ctx.StanzaID = proto.String(string(quote.ID))
+		ctx.Participant = proto.String(quote.Sender.String())
+	}
+	if len(mentions) > 0 {
+		jids := make([]string, 0, len(mentions))
+		for _, j := range mentions {
+			if !j.IsEmpty() {
+				jids = append(jids, j.String())
+			}
+		}
+		ctx.MentionedJID = jids
+	}
+	return ctx
+}
 
 func (c *realConn) PairQR(connCtx, pairCtx context.Context) (<-chan QRItem, error) {
 	ch, err := c.cli.GetQRChannel(pairCtx)
@@ -240,6 +408,27 @@ func translate(raw any) any {
 			Timestamp:     ev.Info.Timestamp,
 			IsFromMe:      ev.Info.IsFromMe,
 			IsUnavailable: ev.IsUnavailable,
+		}
+	case *events.Receipt:
+		return Receipt{
+			Chat:   ev.Chat,
+			Sender: ev.Sender,
+			IDs:    ev.MessageIDs,
+			Type:   ev.Type,
+			At:     ev.Timestamp,
+		}
+	case *events.ChatPresence:
+		return ChatPresence{
+			Chat:   ev.Chat,
+			Sender: ev.Sender,
+			State:  ev.State,
+			Media:  ev.Media,
+		}
+	case *events.Presence:
+		return Presence{
+			From:        ev.From,
+			Unavailable: ev.Unavailable,
+			LastSeen:    ev.LastSeen,
 		}
 	default:
 		return nil

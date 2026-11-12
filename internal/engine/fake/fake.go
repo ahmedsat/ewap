@@ -8,6 +8,13 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"go.mau.fi/whatsmeow"
+	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	waTypes "go.mau.fi/whatsmeow/types"
+
 	"github.com/ahmedsat/ewap/internal/engine"
 )
 
@@ -33,6 +40,11 @@ type Conn struct {
 	PairQRBlock    bool // keep the QR channel open until pairing is cancelled
 	PairPhoneBlock bool // block PairPhone until the connection context ends
 	SuppressEvent  bool // when true, Connect does not emit Connected
+
+	// Send behavior knobs.
+	SendErr     error // if set, SendMessage returns this error
+	SendResp    waTypes.MessageID
+	MarkReadErr error
 
 	connected bool
 	loggedIn  bool
@@ -204,4 +216,125 @@ func (c *Conn) HandlerCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.handlers)
+}
+
+// GenerateMessageID returns a random message ID.
+func (c *Conn) GenerateMessageID() waTypes.MessageID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("GenerateMessageID")
+	if c.SendResp != "" {
+		return c.SendResp
+	}
+	return waTypes.MessageID("fake-msg-id")
+}
+
+// BuildReaction builds a reaction message for testing.
+func (c *Conn) BuildReaction(chat, sender waTypes.JID, id waTypes.MessageID, reaction string) *waE2E.Message {
+	c.mu.Lock()
+	c.record("BuildReaction")
+	c.mu.Unlock()
+	return &waE2E.Message{
+		ReactionMessage: &waE2E.ReactionMessage{
+			Key:               c.BuildMessageKey(chat, sender, id),
+			Text:              new(reaction),
+			SenderTimestampMS: new(time.Now().UnixMilli()),
+		},
+	}
+}
+
+// BuildMessageKey builds a message key for testing.
+func (c *Conn) BuildMessageKey(chat, sender waTypes.JID, id waTypes.MessageID) *waCommon.MessageKey {
+	c.mu.Lock()
+	c.record("BuildMessageKey")
+	c.mu.Unlock()
+	return &waCommon.MessageKey{
+		RemoteJID: proto.String(chat.String()),
+		FromMe:    proto.Bool(true),
+		ID:        proto.String(string(id)),
+	}
+}
+
+// SendMessage records the call and returns the configured response.
+func (c *Conn) SendMessage(ctx context.Context, to waTypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (waTypes.MessageID, error) {
+	c.mu.Lock()
+	c.record("SendMessage")
+	err := c.SendErr
+	resp := c.SendResp
+	c.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if resp != "" {
+		return resp, nil
+	}
+	return waTypes.MessageID("fake-msg-id"), nil
+}
+
+// MarkRead records the call.
+func (c *Conn) MarkRead(ctx context.Context, ids []waTypes.MessageID, timestamp time.Time, chat, sender waTypes.JID, receiptType ...waTypes.ReceiptType) error {
+	c.mu.Lock()
+	c.record("MarkRead")
+	err := c.MarkReadErr
+	c.mu.Unlock()
+	return err
+}
+
+// SendChatPresence records the call.
+func (c *Conn) SendChatPresence(ctx context.Context, jid waTypes.JID, state waTypes.ChatPresence, media waTypes.ChatPresenceMedia) error {
+	c.mu.Lock()
+	c.record("SendChatPresence")
+	c.mu.Unlock()
+	return nil
+}
+
+// SendPresence records the call.
+func (c *Conn) SendPresence(ctx context.Context, state waTypes.Presence) error {
+	c.mu.Lock()
+	c.record("SendPresence")
+	c.mu.Unlock()
+	return nil
+}
+
+// SendText records the call and returns the configured response.
+func (c *Conn) SendText(ctx context.Context, chat waTypes.JID, text string, quote *engine.MessageRef, mentions []waTypes.JID) (waTypes.MessageID, error) {
+	c.mu.Lock()
+	c.record("SendText")
+	err := c.SendErr
+	resp := c.SendResp
+	c.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if resp != "" {
+		return resp, nil
+	}
+	return waTypes.MessageID("fake-msg-id"), nil
+}
+
+// SendReaction records the call.
+func (c *Conn) SendReaction(ctx context.Context, chat, sender waTypes.JID, id waTypes.MessageID, emoji string) error {
+	c.mu.Lock()
+	c.record("SendReaction")
+	err := c.SendErr
+	c.mu.Unlock()
+	return err
+}
+
+// EditText records the call.
+func (c *Conn) EditText(ctx context.Context, chat waTypes.JID, id waTypes.MessageID, text string) error {
+	c.mu.Lock()
+	c.record("EditText")
+	err := c.SendErr
+	c.mu.Unlock()
+	return err
+}
+
+// Revoke records the call.
+func (c *Conn) Revoke(ctx context.Context, chat waTypes.JID, id waTypes.MessageID) error {
+	c.mu.Lock()
+	c.record("Revoke")
+	err := c.SendErr
+	c.mu.Unlock()
+	return err
 }
