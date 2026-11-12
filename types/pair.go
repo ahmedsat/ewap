@@ -6,6 +6,6 @@ import "time"
 type PairQR struct {
 	Code      string // raw string to encode as a QR matrix
 	Index     int    // 0-based frame index
-	Count     int    // total frames in this session
+	Count     int    // total frames, or 0 when the session does not report one
 	ExpiresIn time.Duration
 }
