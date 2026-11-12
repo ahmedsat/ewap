@@ -828,7 +828,7 @@ func buildMediaMessage(src types.MediaSource, mediaType whatsmeow.MediaType, res
 			FileSHA256:    resp.FileSHA256,
 			FileLength:    &resp.FileLength,
 			Mimetype:      proto.String(src.MimeType),
-			Caption:       proto.String(src.MimeType),
+			Caption:       proto.String(src.Caption),
 		}
 		if len(src.Thumbnail) > 0 {
 			v.JPEGThumbnail = src.Thumbnail
@@ -875,7 +875,7 @@ func buildMediaMessage(src types.MediaSource, mediaType whatsmeow.MediaType, res
 			FileSHA256:    resp.FileSHA256,
 			FileLength:    &resp.FileLength,
 			Mimetype:      proto.String(src.MimeType),
-			Caption:       proto.String(src.MimeType),
+			Caption:       proto.String(src.Caption),
 		}
 		if len(src.Thumbnail) > 0 {
 			v.JPEGThumbnail = src.Thumbnail
@@ -982,13 +982,13 @@ func (a *Account) SendMedia(ctx context.Context, chat types.JID, src types.Media
 		Outgoing:  true,
 		Timestamp: time.Now(),
 		Type:      mediaTypeToMessageType(mediaType),
-		Body:      src.MimeType,
+		Body:      src.Caption,
 		Media: &types.Media{
 			Kind:          mediaKindFromType(mediaType),
 			MimeType:      src.MimeType,
 			Size:          int64(len(data)),
 			Filename:      src.Filename,
-			Caption:       src.MimeType,
+			Caption:       src.Caption,
 			DirectPath:    resp.DirectPath,
 			MediaKey:      resp.MediaKey,
 			FileSHA256:    resp.FileSHA256,

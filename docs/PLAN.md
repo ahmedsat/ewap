@@ -448,6 +448,7 @@ type MediaSource struct {
     Filename, MimeType string
     Data               []byte
     Reader             io.Reader
+    Caption            string   // optional caption for image/video
     Thumbnail          []byte
 }
 func File(path string) MediaSource // convenience

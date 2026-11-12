@@ -215,6 +215,8 @@ type MediaSource struct {
 	MimeType string
 	Data     []byte
 	Reader   io.Reader
+	// Caption is optional text attached to image and video messages.
+	Caption string
 	// Thumbnail is an optional small preview (e.g. JPEG for video).
 	Thumbnail []byte
 }
