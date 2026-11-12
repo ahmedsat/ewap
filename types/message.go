@@ -2,6 +2,9 @@ package types
 
 import (
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -188,4 +191,29 @@ func ApplySendOptions(opts ...SendOption) SendSpec {
 		opt(&s)
 	}
 	return s
+}
+
+// MediaSource is the source of media to be sent. Exactly one of Data or Reader
+// should be provided; Data takes precedence.
+type MediaSource struct {
+	Filename string
+	MimeType string
+	Data     []byte
+	Reader   io.Reader
+	// Thumbnail is an optional small preview (e.g. JPEG for video).
+	Thumbnail []byte
+}
+
+// File reads path into a MediaSource. The entire file is loaded into memory.
+func File(path string) (MediaSource, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return MediaSource{}, err
+	}
+	return Bytes(filepath.Base(path), data), nil
+}
+
+// Bytes builds a MediaSource from an in-memory buffer.
+func Bytes(name string, b []byte) MediaSource {
+	return MediaSource{Filename: name, Data: b}
 }
