@@ -89,6 +89,53 @@ func TestListChatsOrdersByRecencyThenPin(t *testing.T) {
 	}
 }
 
+func TestIncrementAndClearChatUnread(t *testing.T) {
+	ctx := context.Background()
+	st := openMemory(t)
+	accJID := "201111111111@s.whatsapp.net"
+	chat, err := types.ParseJID("202222222200@s.whatsapp.net")
+	if err != nil {
+		t.Fatalf("ParseJID: %v", err)
+	}
+	if err := st.UpsertChatFromMessage(ctx, accJID, types.Message{
+		Chat: chat, ID: "M-1", Timestamp: time.UnixMilli(1000), Type: types.MessageText, Body: "x",
+	}); err != nil {
+		t.Fatalf("UpsertChatFromMessage: %v", err)
+	}
+
+	add := func(delta int64, want int) {
+		t.Helper()
+		if err := st.IncrementChatUnread(ctx, accJID, chat, delta); err != nil {
+			t.Fatalf("IncrementChatUnread(%+d): %v", delta, err)
+		}
+		rec, err := st.GetChat(ctx, accJID, chat)
+		if err != nil {
+			t.Fatalf("GetChat: %v", err)
+		}
+		if rec == nil {
+			t.Fatal("chat missing")
+		}
+		if rec.Unread != want {
+			t.Fatalf("unread = %d, want %d", rec.Unread, want)
+		}
+	}
+	add(1, 1)
+	add(1, 2)
+	add(-1, 1)
+	add(-5, 0) // clamps at zero, never negative
+	add(3, 3)
+	if err := st.ClearChatUnread(ctx, accJID, chat); err != nil {
+		t.Fatalf("ClearChatUnread: %v", err)
+	}
+	rec, err := st.GetChat(ctx, accJID, chat)
+	if err != nil {
+		t.Fatalf("GetChat: %v", err)
+	}
+	if rec.Unread != 0 {
+		t.Fatalf("unread = %d after clear, want 0", rec.Unread)
+	}
+}
+
 func TestGetChatMissingReturnsNil(t *testing.T) {
 	ctx := context.Background()
 	st := openMemory(t)

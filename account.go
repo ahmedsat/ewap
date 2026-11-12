@@ -305,12 +305,25 @@ func (a *Account) MarkRead(ctx context.Context, chat types.JID, ids ...types.Mes
 			a.app.opts.Logger.Warn("ewap: update message status", "error", err)
 		}
 	}
+	if sid := a.JID().String(); sid != "" {
+		if err := a.app.store.IncrementChatUnread(context.Background(), sid, chat, -int64(len(ids))); err != nil {
+			a.app.opts.Logger.Warn("ewap: decrement chat unread", "error", err)
+		}
+	}
 	return nil
 }
 
 // MarkChatRead marks every message in chat as read.
 func (a *Account) MarkChatRead(ctx context.Context, chat types.JID) error {
-	return a.MarkRead(ctx, chat)
+	if err := a.MarkRead(ctx, chat); err != nil {
+		return err
+	}
+	if sid := a.JID().String(); sid != "" {
+		if err := a.app.store.ClearChatUnread(context.Background(), sid, chat); err != nil {
+			a.app.opts.Logger.Warn("ewap: clear chat unread", "error", err)
+		}
+	}
+	return nil
 }
 
 // SetTyping sends a typing indicator to chat.
@@ -1680,7 +1693,7 @@ func (a *Account) processEvent(raw any) {
 		}
 	case *engine.MessageEvent:
 		if ev != nil {
-			a.ingestMessage(ev.Message, ev.Edit)
+			a.ingestMessage(ev.Message, ev.Edit, true)
 		}
 	case engine.UndecryptableMessage:
 		a.ingestUndecryptable(ev)
@@ -1752,7 +1765,9 @@ func (a *Account) ingestHistorySync(ev engine.HistorySync) {
 		for _, hm := range conv.Messages {
 			synced++
 			if mev, err := conn.ParseWebMessage(conv.JID, hm.WebMsg); err == nil && mev != nil && !mev.Message.Outgoing {
-				a.ingestMessage(mev.Message, mev.Edit)
+				// History is old news: persist it, but do not count it as
+				// unread.
+				a.ingestMessage(mev.Message, mev.Edit, false)
 			}
 			a.emit(HistorySyncProgress{Total: total, Synced: synced})
 		}
@@ -1816,8 +1831,9 @@ func (a *Account) ingestPresence(ev engine.Presence) {
 }
 
 // ingestMessage persists a message before publishing it. An edit appends to the
-// edit trail and leaves the original row's identity intact.
-func (a *Account) ingestMessage(msg types.Message, edit bool) {
+// edit trail and leaves the original row's identity intact. When countUnread
+// is set and the message is incoming, the chat's unread counter is bumped.
+func (a *Account) ingestMessage(msg types.Message, edit bool, countUnread bool) {
 	accountJID := a.JID().String()
 	if accountJID == "" {
 		return
@@ -1852,6 +1868,11 @@ func (a *Account) ingestMessage(msg types.Message, edit bool) {
 	if err := a.app.store.UpsertChatFromMessage(ctx, accountJID, msg); err != nil {
 		a.app.opts.Logger.Warn("ewap: update chat summary", "error", err)
 	}
+	if countUnread && !msg.Outgoing {
+		if err := a.app.store.IncrementChatUnread(ctx, accountJID, msg.Chat, 1); err != nil {
+			a.app.opts.Logger.Warn("ewap: bump chat unread", "error", err)
+		}
+	}
 	a.emit(IncomingMessage{Message: msg})
 }
 
@@ -1869,7 +1890,7 @@ func (a *Account) ingestUndecryptable(ev engine.UndecryptableMessage) {
 		Type:      types.MessageUnknown,
 		Body:      body,
 		Status:    types.StatusSent,
-	}, false)
+	}, false, true)
 }
 
 func (a *Account) shutdownFromEvent() {

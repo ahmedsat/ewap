@@ -41,6 +41,50 @@ func (s *SQLStore) UpsertChatFromMessage(ctx context.Context, accountJID string,
 	return nil
 }
 
+// IncrementChatUnread adjusts a chat's unread counter by delta, clamped at
+// zero. A positive delta means new unread messages; a negative delta means
+// some were read.
+func (s *SQLStore) IncrementChatUnread(ctx context.Context, accountJID string, jid types.JID, delta int64) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if accountJID == "" {
+		return fmt.Errorf("ewap: account JID is required")
+	}
+	if jid.IsEmpty() {
+		return fmt.Errorf("ewap: chat JID is required")
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE ewap_chats SET unread = MAX(0, unread + ?) WHERE account_jid = ? AND jid = ?`,
+		delta, accountJID, jid.String(),
+	)
+	if err != nil {
+		return fmt.Errorf("ewap: adjust chat unread: %w", err)
+	}
+	return nil
+}
+
+// ClearChatUnread resets a chat's unread counter to zero.
+func (s *SQLStore) ClearChatUnread(ctx context.Context, accountJID string, jid types.JID) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if accountJID == "" {
+		return fmt.Errorf("ewap: account JID is required")
+	}
+	if jid.IsEmpty() {
+		return fmt.Errorf("ewap: chat JID is required")
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE ewap_chats SET unread = 0 WHERE account_jid = ? AND jid = ?`,
+		accountJID, jid.String(),
+	)
+	if err != nil {
+		return fmt.Errorf("ewap: clear chat unread: %w", err)
+	}
+	return nil
+}
+
 // ChatRecord is a stored chat summary.
 type ChatRecord struct {
 	JID             types.JID

@@ -590,3 +590,92 @@ func TestMentionEveryoneExpandsFromRoster(t *testing.T) {
 		t.Fatalf("explicit mentions = %v", got)
 	}
 }
+
+func TestLiveMessageBumpsUnreadAndMarkChatReadClears(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	sender := testSender(1)
+	conn.Emit(msgEvent("MSG-U1", "unread one", sender, false))
+	waitEvent(t, sub, func(ev Event) bool {
+		im, ok := ev.(IncomingMessage)
+		return ok && im.Message.ID == "MSG-U1"
+	})
+	conn.Emit(msgEvent("MSG-U2", "unread two", sender, false))
+	waitEvent(t, sub, func(ev Event) bool {
+		im, ok := ev.(IncomingMessage)
+		return ok && im.Message.ID == "MSG-U2"
+	})
+
+	chats, err := acc.Chats(ctx, types.ListOptions{})
+	if err != nil {
+		t.Fatalf("Chats: %v", err)
+	}
+	if len(chats) != 1 {
+		t.Fatalf("Chats returned %d chats, want 1", len(chats))
+	}
+	if chats[0].Unread != 2 {
+		t.Fatalf("unread = %d, want 2", chats[0].Unread)
+	}
+
+	if err := acc.MarkChatRead(ctx, testChat()); err != nil {
+		t.Fatalf("MarkChatRead: %v", err)
+	}
+	chats, err = acc.Chats(ctx, types.ListOptions{})
+	if err != nil {
+		t.Fatalf("Chats: %v", err)
+	}
+	if chats[0].Unread != 0 {
+		t.Fatalf("unread = %d after MarkChatRead, want 0", chats[0].Unread)
+	}
+}
+
+func TestOutgoingMessageDoesNotBumpUnread(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	acc := seedPaired(t, app, "201111111111", "work")
+
+	if err := acc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitState(t, acc, types.AccountConnected)
+
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	conn.Emit(&engine.MessageEvent{
+		Message: types.Message{
+			ID:        "MSG-OUT",
+			Chat:      testChat(),
+			Sender:    acc.JID(),
+			Outgoing:  true,
+			Timestamp: time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC),
+			Type:      types.MessageText,
+			Body:      "sent from another device",
+			Status:    types.StatusSent,
+		},
+	})
+	waitEvent(t, sub, func(ev Event) bool {
+		im, ok := ev.(IncomingMessage)
+		return ok && im.Message.ID == "MSG-OUT"
+	})
+
+	chats, err := acc.Chats(ctx, types.ListOptions{UnreadOnly: true})
+	if err != nil {
+		t.Fatalf("Chats: %v", err)
+	}
+	if len(chats) != 0 {
+		t.Fatalf("unread chats = %d, want 0", len(chats))
+	}
+}
