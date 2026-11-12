@@ -26,6 +26,9 @@ type App struct {
 
 	// connFactory is overridden by tests to avoid a real network client.
 	connFactory func(*store.Device) (engine.Conn, error)
+
+	// mediaCache is the shared on-disk media cache.
+	mediaCache *mediaCache
 }
 
 // Open opens (or creates) the SQLite database at path and prepares it for use.
@@ -52,11 +55,18 @@ func Open(ctx context.Context, path string, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
+	mc, err := newMediaCache(options.MediaCacheDir, options.MediaCacheMaxBytes)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+
 	return &App{
-		opts:     options,
-		store:    st,
-		accounts: make(map[string]*Account),
-		live:     make(map[*Account]struct{}),
+		opts:       options,
+		store:      st,
+		accounts:   make(map[string]*Account),
+		live:       make(map[*Account]struct{}),
+		mediaCache: mc,
 	}, nil
 }
 
@@ -151,7 +161,12 @@ func (a *App) Close() error {
 	for _, acc := range accounts {
 		acc.Stop()
 	}
-	return a.store.Close()
+	if err := a.store.Close(); err != nil {
+		_ = a.mediaCache.Close()
+		return err
+	}
+	_ = a.mediaCache.Close()
+	return nil
 }
 
 func (a *App) checkOpen() error {
