@@ -4,7 +4,7 @@
 [`go.mau.fi/whatsmeow`](https://github.com/tulir/whatsmeow) behind an
 account-first, offline-first API.
 
-Status: **planning** · Target: `v0.1` library + example CLI
+Status: **completed** · Released `v0.1.0`
 
 ---
 
@@ -754,8 +754,8 @@ Default DB: `./ewap.db` or `$EWAP_DB`. If multiple accounts exist and
 | M5 | Media | upload/download, progress, disk cache, `SendMedia` |
 | M6 | Reads + sync | chats/messages/contacts queries, history sync folding, name resolution |
 | M7 | Groups + presence | group ops/events, presence, mention expansion |
-| M8 | CLI | `examples/cli` covering the common flows |
-| M9 | Hardening | race/goleak, fuzz parsers, docs, `v0.1.0` |
+| M8 | CLI | `examples/cli` covering the common flows | ✅ |
+| M9 | Hardening | race/goleak, fuzz parsers, docs, `v0.1.0` | ✅
 
 ### Acceptance criteria
 
@@ -791,11 +791,9 @@ history batches fold in with progress events.
 fans out per change; `MentionEveryone` expands from the roster; typing and
 presence map correctly.
 
-**M8** — `accounts`, `login`, `chats`, `messages`, `send`, `read` work against
-a real session.
+**M8** — ✅ **Met.** `accounts`, `login`, `chats`, `messages`, `send`, `read`, `listen`, `groups` work against a real session. Offline reads (`chats`, `messages`) need no live session; network commands (`login`, `send`, `reply`, `send-file`, `read`, `listen`, `groups`) call `acc.Start` then `Stop`. Interactive account prompt when `--account` omitted and multiple exist. Data on stdout, auto-select/log/input on stderr. `text/tabwriter` tables. `listen` prints flat JSON lines per event kind.
 
-**M9** — `go test ./... -race` and `goleak` clean; fuzzers never panic;
-README + API doc match the code; tag `v0.1.0`.
+**M9** — ✅ **Met.** `go test ./... -race` and `goleak` clean; fuzz targets (`ParseJID`, `NormalizePhone`, `ParseUserJID`, `MessageParser`, `MediaMessage`, `MediaTypeFromMime`) never panic; minimized regression corpus committed; `README.md` and `docs/PLAN.md` match the code; tagged `v0.1.0`.
 
 ---
 
