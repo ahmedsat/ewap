@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -798,8 +799,15 @@ func (a *Account) resolveMentions(ctx context.Context, chat types.JID, spec type
 	}
 	return mentions
 }
+
+// mediaTypeFromMime maps a MIME type to whatsmeow's media classification.
+// MIME types are case-insensitive; the comparison is done on the lowercased,
+// trimmed type with any parameters ("image/png; q=0.5") dropped.
 func mediaTypeFromMime(mime string) whatsmeow.MediaType {
-	switch mime {
+	if i := strings.IndexByte(mime, ';'); i != -1 {
+		mime = mime[:i]
+	}
+	switch strings.ToLower(strings.TrimSpace(mime)) {
 	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif":
 		return whatsmeow.MediaImage
 	case "video/mp4", "video/quicktime", "video/3gp", "video/x-msvideo":

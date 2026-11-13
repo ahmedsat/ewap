@@ -7,6 +7,7 @@ package types
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	waTypes "go.mau.fi/whatsmeow/types"
 )
@@ -37,6 +38,19 @@ func ParseJID(s string) (JID, error) {
 	}
 	if jid.User == "" || jid.Server == "" {
 		return waTypes.EmptyJID, fmt.Errorf("ewap: JID %q is incomplete", s)
+	}
+	// WhatsApp identifiers never contain whitespace. Reject it explicitly:
+	// a server like " @" would otherwise parse but not survive String(),
+	// losing the trailing space to TrimSpace on reparse.
+	if strings.IndexFunc(jid.User, unicode.IsSpace) != -1 || strings.IndexFunc(jid.Server, unicode.IsSpace) != -1 {
+		return waTypes.EmptyJID, fmt.Errorf("ewap: JID %q contains whitespace", s)
+	}
+	// whatsmeow's parser consumes "." and ":" in the user part into the
+	// agent/device fields. A leftover separator in the user is not
+	// canonical: String() would emit it, and reparsing would interpret it
+	// differently.
+	if strings.ContainsAny(jid.User, ".:") {
+		return waTypes.EmptyJID, fmt.Errorf("ewap: JID %q has an ambiguous user", s)
 	}
 	return jid, nil
 }

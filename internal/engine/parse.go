@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"math"
 	"time"
 
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
@@ -84,6 +85,16 @@ func parseMessage(ev *events.Message) *MessageEvent {
 	return NewMessageEvent(ev)
 }
 
+// clampUint64 saturates a uint64 to int64, so an absurd file length from a
+// hostile or corrupt payload maps to math.MaxInt64 instead of wrapping to a
+// negative size.
+func clampUint64(v uint64) int64 {
+	if v > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
 func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {
 	ctx := contentContext(content)
 	applyContext(msg, ctx)
@@ -105,7 +116,7 @@ func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {
 		msg.Media = &ewapTypes.Media{
 			Kind:          "image",
 			MimeType:      m.GetMimetype(),
-			Size:          int64(m.GetFileLength()),
+			Size:          clampUint64(m.GetFileLength()),
 			Caption:       m.GetCaption(),
 			Width:         int(m.GetWidth()),
 			Height:        int(m.GetHeight()),
@@ -122,7 +133,7 @@ func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {
 		msg.Media = &ewapTypes.Media{
 			Kind:          "video",
 			MimeType:      m.GetMimetype(),
-			Size:          int64(m.GetFileLength()),
+			Size:          clampUint64(m.GetFileLength()),
 			Caption:       m.GetCaption(),
 			Duration:      time.Duration(m.GetSeconds()) * time.Second,
 			Width:         int(m.GetWidth()),
@@ -139,7 +150,7 @@ func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {
 		msg.Media = &ewapTypes.Media{
 			Kind:          "audio",
 			MimeType:      m.GetMimetype(),
-			Size:          int64(m.GetFileLength()),
+			Size:          clampUint64(m.GetFileLength()),
 			Duration:      time.Duration(m.GetSeconds()) * time.Second,
 			DirectPath:    m.GetDirectPath(),
 			MediaKey:      m.GetMediaKey(),
@@ -156,7 +167,7 @@ func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {
 		msg.Media = &ewapTypes.Media{
 			Kind:          "document",
 			MimeType:      m.GetMimetype(),
-			Size:          int64(m.GetFileLength()),
+			Size:          clampUint64(m.GetFileLength()),
 			Filename:      m.GetFileName(),
 			Caption:       m.GetCaption(),
 			Thumbnail:     m.GetJPEGThumbnail(),
@@ -171,7 +182,7 @@ func applyContent(msg *ewapTypes.Message, content *waE2E.Message) {
 		msg.Media = &ewapTypes.Media{
 			Kind:          "sticker",
 			MimeType:      m.GetMimetype(),
-			Size:          int64(m.GetFileLength()),
+			Size:          clampUint64(m.GetFileLength()),
 			Width:         int(m.GetWidth()),
 			Height:        int(m.GetHeight()),
 			Thumbnail:     m.GetPngThumbnail(),
