@@ -51,6 +51,7 @@ if err := acc.Start(ctx); err != nil { return err }
 acc, err = app.NewAccount(ctx, ewap.AccountOptions{Label: "work"})
 qr, err := acc.PairQR(ctx)              // <-chan types.PairQR
 for frame := range qr { render(frame.Code) }
+if err := acc.WaitPaired(ctx); err != nil { return err }
 // or: code, expires, err := acc.PairPhone(ctx, "+201234567890")
 
 // Reads come from the local store.

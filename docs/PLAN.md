@@ -82,6 +82,7 @@ if err := acc.Start(ctx); err != nil { return err }
 acc, err = app.NewAccount(ctx, ewap.AccountOptions{Label: "work"})
 qr, err := acc.PairQR(ctx)              // <-chan types.PairQR
 for frame := range qr { render(frame.Code) }
+if err := acc.WaitPaired(ctx); err != nil { return err }
 // or: code, expires, err := acc.PairPhone(ctx, "+201234567890")
 
 // Reads come from the local store.
@@ -388,7 +389,7 @@ func (a *Account) WaitForState(ctx context.Context, states ...types.AccountState
 // Pairing (unpaired accounts only). Both calls start the client if needed.
 func (a *Account) PairQR(ctx context.Context) (<-chan types.PairQR, error)
 func (a *Account) PairPhone(ctx context.Context, phone string) (code string, expires time.Time, err error)
-func (a *Account) WaitPaired(ctx context.Context) error // blocks until Connected
+func (a *Account) WaitPaired(ctx context.Context) error // blocks until Connected; ErrPairingFailed if the link ends unpaired
 
 // Reads (local)
 func (a *Account) Chats(ctx context.Context, opts ListOptions) ([]types.Chat, error)

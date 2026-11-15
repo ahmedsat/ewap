@@ -1310,27 +1310,55 @@ func (a *Account) PairQR(ctx context.Context) (<-chan types.PairQR, error) {
 	go func() {
 		defer a.workers.done()
 		defer close(out)
-		defer a.endPairing()
 		defer stopLink()
 		defer pairCancel()
 
+		// On success the session must stay live so the Connected event can
+		// arrive. Calling endPairing on the success path races
+		// handlePairSuccess (it persists Paired=true on the dispatch
+		// goroutine), so the connection could be torn down before the account
+		// is marked paired and waitConnected would block forever.
+		paired := false
+		defer func() {
+			if !paired {
+				a.endPairing()
+			}
+		}()
+
 		index := 0
+	frames:
 		for item := range items {
-			if item.Event != engine.QREventCode {
+			switch item.Event {
+			case engine.QREventCode:
+				frame := types.PairQR{
+					Code:      item.Code,
+					Index:     index,
+					ExpiresIn: item.Timeout,
+				}
+				index++
+				select {
+				case out <- frame:
+				case <-ctx.Done():
+					return
+				case <-runCtx.Done():
+					return
+				}
+			case engine.QREventSuccess:
+				// Pairing succeeded: stop sending frames. The frames channel
+				// closes and the session stays live so handlePairSuccess can
+				// mark the account paired and Connected can follow.
+				paired = true
+				break frames
+			case engine.QREventTimeout, engine.QREventError:
+				// Pairing failed/expired: stop the frame loop. The frames
+				// channel closes and the deferred endPairing tears the
+				// connection down and returns the account to
+				// WaitingForPair so it can be linked again.
+				break frames
+			default:
+				// Unexpected events (passkey request, client outdated, ...):
+				// ignore.
 				continue
-			}
-			frame := types.PairQR{
-				Code:      item.Code,
-				Index:     index,
-				ExpiresIn: item.Timeout,
-			}
-			index++
-			select {
-			case out <- frame:
-			case <-ctx.Done():
-				return
-			case <-runCtx.Done():
-				return
 			}
 		}
 	}()
@@ -1474,6 +1502,7 @@ func (a *Account) waitConnected(ctx context.Context) error {
 		types.AccountLoggedOut,
 		types.AccountBanned,
 		types.AccountStopped,
+		types.AccountWaitingForPair,
 	)
 	switch state {
 	case types.AccountConnected:
@@ -1482,6 +1511,9 @@ func (a *Account) waitConnected(ctx context.Context) error {
 		return ErrLoggedOut
 	case types.AccountBanned:
 		return ErrBanned
+	case types.AccountWaitingForPair:
+		// Pairing failed, expired, or the server rejected the code.
+		return ErrPairingFailed
 	case types.AccountStopped:
 		if err != nil {
 			return err

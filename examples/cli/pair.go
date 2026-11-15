@@ -53,21 +53,45 @@ func cmdLogin(ctx context.Context, dbPath string, args []string) error {
 		return nil
 	}
 
+	// QR pairing. The frame channel closes when the QR link ends, but it
+	// only carries QR codes — the outcome (success/failure) is reported on
+	// the event bus. Subscribe before PairQR so no event is missed.
+	sub := acc.Subscribe(ewap.BlockOnFull())
+	defer sub.Close()
+
 	frames, err := acc.PairQR(ctx)
 	if err != nil {
 		return fmt.Errorf("qr: %w", err)
 	}
-	paired := make(chan error, 1)
-	go func() { paired <- acc.WaitPaired(ctx) }()
 
-	// The frame channel closes once pairing completes (or ctx is cancelled),
-	// so this loop ends when the device is linked.
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		for ev := range sub.C {
+			switch ev.(type) {
+			case ewap.PairSuccess:
+				done <- nil
+				return
+			case ewap.PairFailed:
+				done <- ev.(ewap.PairFailed).Err
+				return
+			case ewap.LoggedOut:
+				done <- fmt.Errorf("logged out during pairing")
+				return
+			}
+		}
+		done <- fmt.Errorf("pairing ended without success (code expired, rejected, or link closed)")
+	}()
+
+	// Render QR frames until the link ends. The frames channel closes on
+	// success, failure, timeout, or cancellation.
 	for frame := range frames {
 		fmt.Fprintf(os.Stderr, "\nscan with WhatsApp > Settings > Linked devices (frame %d, expires in %s)\n\n",
 			frame.Index+1, frame.ExpiresIn.Round(time.Second))
 		qrterminal.GenerateHalfBlock(frame.Code, qrterminal.M, os.Stdout)
 	}
-	if err := <-paired; err != nil {
+
+	if err := <-done; err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "paired: %s\n", acc.Me().Phone)

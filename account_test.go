@@ -245,8 +245,61 @@ func TestPairQRStreamsFrames(t *testing.T) {
 	if got[0].Code != "first" || got[1].Code != "second" {
 		t.Fatalf("codes = %q, %q", got[0].Code, got[1].Code)
 	}
-	if got := acc.State(); got != types.AccountWaitingForPair {
-		t.Fatalf("state after QR end = %v, want waiting-for-pair", got)
+	// A successful QR link must not tear the session down: the account stays
+	// connecting until the Connected event arrives.
+	if got := acc.State(); got != types.AccountConnecting {
+		t.Fatalf("state after QR success = %v, want connecting", got)
+	}
+}
+
+// TestPairQRSuccessKeepsSessionLive covers the ordering where the QR channel
+// closes on success before the PairSuccess event is dispatched: endPairing
+// must not tear the session down, so the event still arrives and the account
+// reaches Connected.
+func TestPairQRSuccessKeepsSessionLive(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+	conn.PairItems = []engine.QRItem{
+		{Event: engine.QREventCode, Code: "frame", Timeout: 60 * time.Second},
+		{Event: engine.QREventSuccess},
+	}
+
+	acc, err := app.NewAccount(ctx, AccountOptions{Label: "qr"})
+	if err != nil {
+		t.Fatalf("NewAccount: %v", err)
+	}
+	sub := acc.Subscribe(DropOldest(64))
+	defer sub.Close()
+
+	frames, err := acc.PairQR(ctx)
+	if err != nil {
+		t.Fatalf("PairQR: %v", err)
+	}
+	for range frames {
+		// Drain until the channel closes on success.
+	}
+
+	// whatsmeow dispatches PairSuccess from its own goroutine, so it can land
+	// after the QR channel has already closed.
+	conn.Emit(engine.PairSuccess{
+		ID:       waTypes.NewADJID("201234567890", 0, 1),
+		Platform: "Android",
+	})
+	waitEvent(t, sub, func(ev Event) bool {
+		_, ok := ev.(PairSuccess)
+		return ok
+	})
+	if me := acc.Me(); !me.Paired {
+		t.Fatal("account is not paired after PairSuccess")
+	}
+
+	conn.Emit(engine.Connected{})
+	if err := acc.WaitPaired(ctx); err != nil {
+		t.Fatalf("WaitPaired: %v", err)
+	}
+	if got := acc.State(); got != types.AccountConnected {
+		t.Fatalf("state = %v, want connected", got)
 	}
 }
 
@@ -304,6 +357,36 @@ func TestPairPhonePersistsAccountOnSuccess(t *testing.T) {
 	}
 	if len(accounts) != 1 || accounts[0].Phone != "+201234567890" {
 		t.Fatalf("accounts = %+v", accounts)
+	}
+}
+
+func TestWaitPairedReturnsOnPairFailure(t *testing.T) {
+	ctx := context.Background()
+	app := newTestApp(t)
+	conn := useFake(t, app)
+
+	acc, err := app.NewAccount(ctx, AccountOptions{Label: "phone"})
+	if err != nil {
+		t.Fatalf("NewAccount: %v", err)
+	}
+	if _, _, err := acc.PairPhone(ctx, "+201234567890"); err != nil {
+		t.Fatalf("PairPhone: %v", err)
+	}
+
+	// The server rejected the code; the account drops back to WaitingForPair
+	// and WaitPaired must return instead of blocking until ctx is cancelled.
+	conn.Emit(engine.PairError{Err: errors.New("companion_hello_error")})
+	waitState(t, acc, types.AccountWaitingForPair)
+
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- acc.WaitPaired(ctx) }()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, ErrPairingFailed) {
+			t.Fatalf("WaitPaired error = %v, want ErrPairingFailed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitPaired did not return after pairing failure")
 	}
 }
 

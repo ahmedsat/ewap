@@ -14,6 +14,7 @@ var (
 	ErrAlreadyPaired    = errors.New("ewap: account is already paired")
 	ErrLoggedOut        = errors.New("ewap: account is logged out")
 	ErrBanned           = errors.New("ewap: account is banned")
+	ErrPairingFailed    = errors.New("ewap: pairing failed or expired")
 	ErrAccountNotFound  = errors.New("ewap: account not found")
 	ErrAmbiguousAccount = errors.New("ewap: account reference is ambiguous")
 	ErrAccountInUse     = errors.New("ewap: account is already connected")
