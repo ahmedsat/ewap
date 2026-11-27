@@ -6,6 +6,7 @@
     "qrterminal",
     "sqlstore",
     "Warnf",
-    "whatsmeow"
+    "whatsmeow",
+    "zerolog"
   ]
 }
