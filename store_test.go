@@ -222,3 +222,36 @@ func TestClassifyMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestExtensionForMIMEUsesCommonExtension(t *testing.T) {
+	tests := []struct {
+		mimeType string
+		want     string
+	}{
+		{mimeType: "image/jpeg", want: ".jpg"},
+		{mimeType: "image/jpeg; charset=utf-8", want: ".jpg"},
+		{mimeType: "image/png", want: ".png"},
+		{mimeType: "video/mp4", want: ".mp4"},
+		{mimeType: "audio/ogg", want: ".ogg"},
+		{mimeType: "application/pdf", want: ".pdf"},
+		{mimeType: "", want: ""},
+	}
+	for _, tt := range tests {
+		if got := extensionForMIME(tt.mimeType); got != tt.want {
+			t.Fatalf("extensionForMIME(%q)=%q, want %q", tt.mimeType, got, tt.want)
+		}
+	}
+
+	if got := extensionForMedia(MediaInfo{MimeType: "image/jpeg", Filename: "photo.jfif"}); got != ".jpg" {
+		t.Fatalf("known MIME should override filename extension: %q", got)
+	}
+	if got := extensionForMedia(MediaInfo{MimeType: "application/x-custom", Filename: "report.PDF"}); got != ".pdf" {
+		t.Fatalf("unknown MIME should use filename extension: %q", got)
+	}
+	if got := safeFilenameExtension("archive.tar.gz"); got != ".gz" {
+		t.Fatalf("safeFilenameExtension=%q, want .gz", got)
+	}
+	if got := safeFilenameExtension("bad.name$"); got != "" {
+		t.Fatalf("unsafe filename extension should be rejected: %q", got)
+	}
+}

@@ -180,7 +180,7 @@ func downloadMedia(
 }
 
 func persistMediaBytes(ctx context.Context, store *ewapStore, msg StoredMessage, internal internalMedia, media MediaInfo, data []byte) error {
-	name := fmt.Sprintf("%s-%d-%s%s", safeFilePart(msg.ID), msg.Version, safeFilePart(string(msg.Type)), extensionForMIME(media.MimeType))
+	name := fmt.Sprintf("%s-%d-%s%s", safeFilePart(msg.ID), msg.Version, safeFilePart(string(msg.Type)), extensionForMedia(media))
 	path := filepath.Join(store.mediaDir, name)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		media.Status = MediaStatusFailed
@@ -203,15 +203,99 @@ func mediaInfoForBytes(data []byte, fallback *MediaInfo) MediaInfo {
 	return MediaInfo{Size: int64(len(data))}
 }
 
+var commonMIMEExtensions = map[string]string{
+	"image/jpeg":         ".jpg",
+	"image/jpg":          ".jpg",
+	"image/png":          ".png",
+	"image/gif":          ".gif",
+	"image/webp":         ".webp",
+	"image/heic":         ".heic",
+	"image/heif":         ".heif",
+	"video/mp4":          ".mp4",
+	"video/3gpp":         ".3gp",
+	"video/webm":         ".webm",
+	"video/quicktime":    ".mov",
+	"audio/mpeg":         ".mp3",
+	"audio/mp3":          ".mp3",
+	"audio/mp4":          ".m4a",
+	"audio/ogg":          ".ogg",
+	"audio/opus":         ".ogg",
+	"audio/wav":          ".wav",
+	"audio/x-wav":        ".wav",
+	"audio/aac":          ".aac",
+	"application/pdf":    ".pdf",
+	"application/zip":    ".zip",
+	"application/gzip":   ".gz",
+	"text/plain":         ".txt",
+	"text/csv":           ".csv",
+	"application/msword": ".doc",
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+	"application/vnd.ms-excel": ".xls",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         ".xlsx",
+	"application/vnd.ms-powerpoint":                                             ".ppt",
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
+
+var preferredExtensions = []string{
+	".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
+	".mp4", ".3gp", ".webm", ".mov",
+	".mp3", ".m4a", ".ogg", ".wav", ".aac",
+	".pdf", ".zip", ".gz", ".txt", ".csv",
+	".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+}
+
+func extensionForMedia(media MediaInfo) string {
+	if ext := extensionForMIME(media.MimeType); ext != "" {
+		return ext
+	}
+	return safeFilenameExtension(media.Filename)
+}
+
 func extensionForMIME(mimeType string) string {
-	if mimeType == "" {
+	mt := normalizeMIME(mimeType)
+	if mt == "" {
 		return ""
 	}
-	exts, err := mime.ExtensionsByType(mimeType)
+	if ext, ok := commonMIMEExtensions[mt]; ok {
+		return ext
+	}
+	exts, err := mime.ExtensionsByType(mt)
 	if err != nil || len(exts) == 0 {
 		return ""
 	}
+	for _, preferred := range preferredExtensions {
+		for _, ext := range exts {
+			if strings.EqualFold(ext, preferred) {
+				return preferred
+			}
+		}
+	}
 	return exts[0]
+}
+
+func normalizeMIME(mimeType string) string {
+	mt := strings.TrimSpace(mimeType)
+	if mt == "" {
+		return ""
+	}
+	if parsed, _, err := mime.ParseMediaType(mt); err == nil {
+		mt = parsed
+	}
+	return strings.ToLower(mt)
+}
+
+func safeFilenameExtension(filename string) string {
+	ext := strings.ToLower(filepath.Ext(filename))
+	if len(ext) < 2 || len(ext) > 10 {
+		return ""
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return ext
 }
 
 func safeFilePart(s string) string {
