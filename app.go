@@ -119,6 +119,16 @@ type App struct {
 	closeCh         chan struct{}
 }
 
+func (a *App) CanSetPresence() bool {
+	cli, err := a.requireClient(true)
+	if err != nil ||
+		cli == nil ||
+		(len(cli.Store.PushName) == 0 && cli.MessengerConfig == nil) {
+		return false
+	}
+	panic("unimplemented")
+}
+
 // New creates a new App with the given config.
 func New(cfg Config) (*App, error) {
 	if strings.TrimSpace(cfg.DBPath) == "" {

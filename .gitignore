@@ -1,3 +1,4 @@
 # Local runtime data
 *.db
 *_media/
+mine/
